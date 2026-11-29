@@ -26,6 +26,12 @@ env:
   # dropped NVIDIA Volta (sm_70 / Tesla V100) support completely.
   CUDA_VERSION: '12.9'
   CUDA_ARCHITECTURES: '70;86'
+  # Prebuilt Web UI assets embedded into llama-server, from the upstream
+  # ggml-org/llama-ui bucket. That bucket is keyed by llama.cpp's own build
+  # number, which this fork does not share — and a shallow checkout would even
+  # derive "b1" (git rev-list --count HEAD == 1). A `b<count>` revision can
+  # therefore only 404 and fall back, so ask for `latest` directly.
+  HF_UI_VERSION: latest
 
 jobs:
   static-and-cpu-tests:
@@ -39,6 +45,12 @@ jobs:
 
       - name: Run V100 / PCIe static regression checks
         run: python3 tests/test-v100-pcie-opts-static.py
+
+      - name: Run UI asset provisioning regression checks
+        # Guards the prebuilt-UI path: both SvelteKit asset layouts must be
+        # accepted and an unusable archive must degrade to "no embedded UI"
+        # instead of failing the build.
+        run: python3 tests/test-ui-assets-static.py
 
       - name: Install build tools
         run: |
@@ -167,6 +179,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run UI asset provisioning regression checks
+        # Same check as the Ubuntu job, so the Windows provisioning path stays
+        # covered too; runs before the long CUDA install to fail fast.
+        run: python tests/test-ui-assets-static.py
 
       - name: Setup MSVC 2022 (x64)
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1

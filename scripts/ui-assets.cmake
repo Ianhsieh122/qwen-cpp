@@ -37,7 +37,7 @@ function(mime_from_ext name out_var)
         set(m "text/html; charset=utf-8")
     elseif(ext_str STREQUAL "css")
         set(m "text/css")
-    elseif(ext_str STREQUAL "js")
+    elseif(ext_str STREQUAL "js" OR ext_str STREQUAL "mjs")
         set(m "application/javascript")
     elseif(ext_str STREQUAL "json")
         set(m "application/json")
@@ -61,22 +61,28 @@ function(mime_from_ext name out_var)
     set(${out_var} "${m}" PARENT_SCOPE)
 endfunction()
 
-# Fail when a dist tree is present but is missing files the UI needs at
-# runtime; catches truncated/stale asset trees early with a useful message.
-function(ui_validate_assets files in_dir)
-    list(LENGTH files n_assets)
-    if(n_assets EQUAL 0)
-        return()
-    endif()
-
+# List the files the UI needs at runtime that are not in ${files}.
+#
+# Two layouts have to be accepted:
+#   - the tree this fork's UI builds (SvelteKit with `bundleStrategy: 'single'`),
+#     which emits _app/immutable/bundle[hash].js and
+#     _app/immutable/assets/bundle[hash].css;
+#   - the tree a newer llama.cpp builds (the default split strategy), which
+#     emits _app/immutable/entry/start[hash].js and the CSS under
+#     _app/immutable/assets/. A prebuilt archive resolved as `latest` can come
+#     from either, and both are served fine by the embedded-asset table, so the
+#     layout must not decide whether the build succeeds.
+function(ui_missing_assets files out_var)
     set(found_index FALSE)
     set(found_manifest FALSE)
     set(found_sw FALSE)
+    # the service worker: sw.js plus either SvelteKit's service-worker.js or the
+    # workbox-*.js library it loads
+    set(found_service_worker FALSE)
     set(found_build_json FALSE)
     set(found_version_json FALSE)
     set(found_bundle_js FALSE)
     set(found_bundle_css FALSE)
-    set(found_workbox_js FALSE)
 
     foreach(f ${files})
         get_filename_component(base "${f}" NAME)
@@ -86,16 +92,16 @@ function(ui_validate_assets files in_dir)
             set(found_manifest TRUE)
         elseif(base STREQUAL "sw.js")
             set(found_sw TRUE)
+        elseif(base STREQUAL "service-worker.js" OR base MATCHES "^workbox.*\\.js$")
+            set(found_service_worker TRUE)
         elseif(base STREQUAL "build.json")
             set(found_build_json TRUE)
         elseif(base STREQUAL "version.json")
             set(found_version_json TRUE)
-        elseif(base MATCHES "^bundle.*\\.js$")
+        elseif(base MATCHES "^bundle.*\\.js$" OR f MATCHES "(^|/)_app/immutable/entry/start\\.[^/]*\\.js$")
             set(found_bundle_js TRUE)
-        elseif(base MATCHES "^bundle.*\\.css$")
+        elseif(base MATCHES "^bundle.*\\.css$" OR f MATCHES "(^|/)_app/immutable/assets/[^/]*\\.css$")
             set(found_bundle_css TRUE)
-        elseif(base MATCHES "^workbox.*\\.js$")
-            set(found_workbox_js TRUE)
         endif()
     endforeach()
 
@@ -109,6 +115,9 @@ function(ui_validate_assets files in_dir)
     if(NOT found_sw)
         list(APPEND missing "sw.js")
     endif()
+    if(NOT found_service_worker)
+        list(APPEND missing "workbox[hash].js (or service-worker.js)")
+    endif()
     if(NOT found_build_json)
         list(APPEND missing "build.json")
     endif()
@@ -116,15 +125,27 @@ function(ui_validate_assets files in_dir)
         list(APPEND missing "version.json")
     endif()
     if(NOT found_bundle_js)
-        list(APPEND missing "bundle[hash].js")
+        list(APPEND missing "bundle[hash].js (or _app/immutable/entry/start[hash].js)")
     endif()
     if(NOT found_bundle_css)
-        list(APPEND missing "bundle[hash].css")
-    endif()
-    if(NOT found_workbox_js)
-        list(APPEND missing "workbox[hash].js")
+        list(APPEND missing "bundle[hash].css (or _app/immutable/assets/[name][hash].css)")
     endif()
 
+    set(${out_var} "${missing}" PARENT_SCOPE)
+endfunction()
+
+# Fail when a dist tree is present but is missing files the UI needs at
+# runtime; catches truncated/stale asset trees early with a useful message.
+# Only for trees this build produced itself (tools/ui/dist, npm output) - an
+# archive downloaded from the bucket is checked by hf_download() instead, where
+# the next candidate can still be tried.
+function(ui_validate_assets files in_dir)
+    list(LENGTH files n_assets)
+    if(n_assets EQUAL 0)
+        return()
+    endif()
+
+    ui_missing_assets("${files}" missing)
     if(missing)
         set(listing "")
         foreach(f ${files})
@@ -445,6 +466,7 @@ function(hf_download version out_var out_resolved)
         list(APPEND candidates "${version}")
     endif()
     list(APPEND candidates "latest")
+    list(REMOVE_DUPLICATES candidates)
 
     foreach(resolved ${candidates})
         set(base "https://huggingface.co/buckets/${HF_BUCKET}/resolve/${resolved}")
@@ -505,8 +527,20 @@ function(hf_download version out_var out_resolved)
 
         file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${DIST_DIR}")
 
-        if(NOT EXISTS "${DIST_DIR}/index.html")
-            message(STATUS "UI: archive from ${resolved} is missing required assets")
+        # Check the archive here and not in emit_files(): `latest` can be a build
+        # whose layout this checkout does not know, and that has to reject the
+        # candidate while the next one can still be tried, instead of leaving a
+        # tree behind that fails the build later.
+        file(GLOB_RECURSE extracted
+            LIST_DIRECTORIES false
+            RELATIVE "${DIST_DIR}"
+            "${DIST_DIR}/*"
+        )
+        ui_missing_assets("${extracted}" missing)
+        if(missing)
+            string(REPLACE ";" ", " missing "${missing}")
+            message(STATUS "UI: archive from ${resolved} is missing required assets: ${missing}")
+            file(REMOVE_RECURSE "${DIST_DIR}")
             continue()
         endif()
 

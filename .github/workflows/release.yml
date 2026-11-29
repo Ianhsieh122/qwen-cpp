@@ -25,6 +25,11 @@ env:
   # dropped NVIDIA Volta (sm_70 / Tesla V100) support completely.
   CUDA_VERSION: '12.9'
   CUDA_ARCHITECTURES: '70;86'
+  # Prebuilt Web UI assets embedded into llama-server, from the upstream
+  # ggml-org/llama-ui bucket. That bucket is keyed by llama.cpp's own build
+  # number, which this fork does not share, so a derived `b<count>` revision
+  # can only 404 and fall back — ask for `latest` directly.
+  HF_UI_VERSION: latest
 
 jobs:
   resolve-tag:
@@ -70,6 +75,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Full history: cmake/build-info.cmake derives LLAMA_BUILD_NUMBER from
+          # `git rev-list --count HEAD`, which is 1 in a shallow clone and would
+          # make released binaries report "b1".
+          fetch-depth: 0
 
       - name: Install minimal CUDA 12.9 toolkit & build tools
         run: |
@@ -133,6 +143,21 @@ jobs:
             --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops
           ccache --show-stats
 
+      - name: Verify embedded UI assets
+        # A prebuilt asset tree that does not match any layout this checkout
+        # knows is rejected with a warning, which is right for CI but not for a
+        # release: fail here rather than publish a llama-server without a UI.
+        run: |
+          set -euo pipefail
+          ui_h=build-linux-cuda/tools/ui/ui.h
+          ui_cpp=build-linux-cuda/tools/ui/ui.cpp
+          if ! grep -q '^#define LLAMA_UI_HAS_ASSETS 1' "$ui_h"; then
+            echo "::error::llama-server would ship without an embedded UI (see the UI: lines above)"
+            grep -n 'LLAMA_UI_HAS_ASSETS' "$ui_h" || true
+            exit 1
+          fi
+          echo "Embedded UI assets: $(grep -o 'static const unsigned char asset_' "$ui_cpp" | wc -l)"
+
       - name: Package Linux CUDA .zip
         env:
           TAG: ${{ needs.resolve-tag.outputs.tag }}
@@ -174,6 +199,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Full history: cmake/build-info.cmake derives LLAMA_BUILD_NUMBER from
+          # `git rev-list --count HEAD`, which is 1 in a shallow clone and would
+          # make released binaries report "b1".
+          fetch-depth: 0
 
       - name: Setup MSVC 2022 (x64)
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
@@ -281,6 +311,23 @@ jobs:
 
           & sccache --show-stats
           & sccache --stop-server | Out-Null
+
+      - name: Verify embedded UI assets
+        # A prebuilt asset tree that does not match any layout this checkout
+        # knows is rejected with a warning, which is right for CI but not for a
+        # release: fail here rather than publish a llama-server without a UI.
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $uiH = "build-win-cuda-v100\tools\ui\ui.h"
+          $uiCpp = "build-win-cuda-v100\tools\ui\ui.cpp"
+          if (-not (Select-String -Path $uiH -Pattern '^#define LLAMA_UI_HAS_ASSETS 1' -Quiet)) {
+            Select-String -Path $uiH -Pattern 'LLAMA_UI_HAS_ASSETS' | Out-Host
+            throw "llama-server would ship without an embedded UI (see the UI: lines above)"
+          }
+          $count = ([regex]::Matches((Get-Content $uiCpp -Raw), 'static const unsigned char asset_')).Count
+          Write-Host "Embedded UI assets: $count"
+          if ($count -lt 1) { throw "Expected at least one embedded UI asset, found $count" }
 
       - name: Package Windows CUDA .zip and separate cudart .zip
         shell: pwsh
