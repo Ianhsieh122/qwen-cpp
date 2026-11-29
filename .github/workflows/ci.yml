@@ -165,6 +165,50 @@ jobs:
             --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops
           ccache --show-stats
 
+      - name: Stage Linux CUDA binary bundle
+        # Without this the Linux job only compiles: nothing lands on the run page,
+        # so the only downloadable bundle was the Windows one (and the Release
+        # zips, which need a v* tag).
+        run: |
+          set -euo pipefail
+          stage=artifact-linux-cuda
+          rm -rf "$stage"
+          mkdir -p "$stage"
+
+          bin_dir=build-linux-cuda/bin
+          for exe in llama-server llama-cli llama-bench llama-perplexity test-backend-ops; do
+            if [ ! -f "$bin_dir/$exe" ]; then
+              echo "Expected binary missing: $bin_dir/$exe" >&2
+              exit 1
+            fi
+            cp -a "$bin_dir/$exe" "$stage/"
+          done
+
+          # Bundle the project's shared libraries (libllama.so, libggml*.so, ...).
+          # CUDA 12.9 runtime libraries are intentionally NOT bundled to keep the
+          # artifact small; install CUDA 12.9 on the host.
+          shopt -s nullglob
+          for lib in "$bin_dir"/lib*.so*; do
+            cp -a "$lib" "$stage/"
+          done
+
+          cp LICENSE README.md "$stage/"
+          {
+            echo "qwen-cpp Ubuntu 24.04 CUDA 12.9 (sm_70;sm_86) CI Artifact"
+            echo "Commit: $GITHUB_SHA"
+            echo "Requires: NVIDIA CUDA 12.9 runtime (libcudart.so.12, libcublas.so.12, libcublasLt.so.12) on LD_LIBRARY_PATH"
+          } > "$stage/README-artifact.txt"
+
+          ls -lh "$stage"
+
+      - name: Upload Linux CUDA binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qwen-cpp-linux-cuda12.9-sm70_86
+          path: artifact-linux-cuda
+          retention-days: 7
+          if-no-files-found: error
+
   build-windows-cuda:
     name: Build Windows CUDA 12.9 sm_70;86 (Windows 2022)
     # Pinned to windows-2022 (Visual Studio 2022 / MSVC 14.4x).
