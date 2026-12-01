@@ -18,8 +18,8 @@ def main() -> None:
     for qtype, limit in (
         ("GGML_TYPE_Q2_K", 4),
         ("GGML_TYPE_Q3_K", 6),
-        ("GGML_TYPE_Q4_K", 5),
-        ("GGML_TYPE_Q5_K", 6),
+        ("GGML_TYPE_Q4_K", 7),
+        ("GGML_TYPE_Q5_K", 7),
         ("GGML_TYPE_Q6_K", 7),
     ):
         if not re.search(rf"case\s+{qtype}:\s*return\s+ne11\s*<=\s*{limit};", volta_block):
@@ -204,6 +204,13 @@ def main() -> None:
     srv_ctx_cpp = (ROOT / "tools/server/server-context.cpp").read_text(encoding="utf-8")
     require(srv_ctx_cpp, "prompt_cache.can_admit", "server-context.cpp missing prompt_save pre-copy admission check")
     require(srv_ctx_cpp, "cache_idle_slots(slot.id)", "server-context.cpp missing unified-KV prompt_load idle-slot retry")
+
+    # Phase 2 & Phase 4 Volta decode / GDN / small-T FA regressions
+    require(mmvq, "vec_dot_q6_K_q8_1_multi_vdr2", "mmvq.cu missing Q6_K multi-col unpack-once kernel")
+    require(cuda_cu, "GGML_CUDA_GRAPH_MULTI_SHAPE", "ggml-cuda.cu missing multi-shape CUDA graph cache")
+    require(mmvq, "GGML_CUDA_MMVQ_CACHE_Q8_1", "mmvq.cu missing shared Q8_1 MMVQ activation cache")
+    fattn_sm70 = (ROOT / "ggml/src/ggml-cuda/fattn-sm70-small-t.cu").read_text(encoding="utf-8")
+    require(fattn_sm70, "tile_mask_hit", "fattn-sm70-small-t.cu missing cooperative tile_mask_hit active guard")
 
 
 if __name__ == "__main__":
