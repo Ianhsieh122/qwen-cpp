@@ -75,7 +75,7 @@ def main() -> None:
 
     fattn_vec = (ROOT / "ggml/src/ggml-cuda/fattn-vec.cuh").read_text(encoding="utf-8")
     require(fattn_vec, "flash_attn_ext_vec_gqa", "fattn-vec.cuh missing GQA-sharing Split-K decode kernel")
-    require(fattn_vec, "launch_fattn<D, 1, 6>", "fattn-vec.cuh missing D=256 GQA-6 launch_fattn dispatch")
+    require(fattn_vec, "launch_fattn<D, 1, 6, char, char>", "fattn-vec.cuh missing D=256 GQA-6 launch_fattn dispatch")
 
     gdn_cu = (ROOT / "ggml/src/ggml-cuda/gated_delta_net.cu").read_text(encoding="utf-8")
     require(gdn_cu, "gdn_cols_per_warp = 4", "gated_delta_net.cu missing 4-col/warp GDN kernel")

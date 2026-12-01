@@ -659,15 +659,16 @@ static __device__ __forceinline__ void flash_attn_vec_gqa_load_row(
 template<int D, int GQA, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
 __launch_bounds__(128, 2)
 static __global__ void flash_attn_ext_vec_gqa(
-        const char * Q_ptr,
-        const char * K_ptr,
-        const char * V_ptr,
-        const char * mask_ptr,
-        const char * sinks_ptr,
-        const int  * KV_max_ptr,
-        float      * dst_ptr,
-        float2     * dst_meta_ptr,
-        float2     * dst_final_meta_ptr,
+        const float2 * __restrict__ Q_ptr,
+        const char   * __restrict__ K_ptr,
+        const char   * __restrict__ V_ptr,
+        const half   * __restrict__ mask_ptr,
+        const float  * __restrict__ sinks_ptr,
+        const int    * __restrict__ KV_max_ptr,
+        const int    * __restrict__ KV_rows_ptr,
+        float        * __restrict__ dst_ptr,
+        float2       * __restrict__ dst_meta_ptr,
+        float2       * __restrict__ dst_final_meta_ptr,
         const float scale,
         const float max_bias,
         const float m0,
@@ -675,25 +676,26 @@ static __global__ void flash_attn_ext_vec_gqa(
         const uint32_t n_head_log2,
         const float logit_softcap,
         const int32_t ne00, const uint3   ne01, const int32_t ne02, const int32_t ne03,
-                            const int32_t nb01, const int32_t nb02, const int32_t nb03,
+                            const int32_t s01,  const int32_t s02,  const int32_t s03,
         const int32_t ne10, const int32_t ne11, const int32_t ne12, const int32_t ne13,
                             const int32_t nb11, const int32_t nb12, const int64_t nb13,
                             const int32_t nb21, const int32_t nb22, const int64_t nb23,
                             const int32_t ne31, const int32_t ne32, const int32_t ne33,
-                            const int32_t nb31, const int32_t nb32, const int64_t nb33) {
+                            const int32_t s31,  const int64_t s32,  const int64_t s33,
+        const fattn_indexed_bias bias) {
     ggml_cuda_pdl_lc();
 #ifdef FLASH_ATTN_AVAILABLE
-    const char * GGML_CUDA_RESTRICT Q        = Q_ptr;
-    const char * GGML_CUDA_RESTRICT K        = K_ptr;
-    const char * GGML_CUDA_RESTRICT V        = V_ptr;
-    const char * GGML_CUDA_RESTRICT mask     = mask_ptr;
-    const char * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
-    const int  * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
-    float      * GGML_CUDA_RESTRICT dst      = dst_ptr;
-    float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
-    float2     * GGML_CUDA_RESTRICT dst_final_meta = dst_final_meta_ptr;
+    const float2 * GGML_CUDA_RESTRICT Q        = Q_ptr;
+    const char   * GGML_CUDA_RESTRICT K        = K_ptr;
+    const char   * GGML_CUDA_RESTRICT V        = V_ptr;
+    const half   * GGML_CUDA_RESTRICT mask     = mask_ptr;
+    const float  * GGML_CUDA_RESTRICT sinks    = sinks_ptr;
+    const int    * GGML_CUDA_RESTRICT KV_max   = KV_max_ptr;
+    float        * GGML_CUDA_RESTRICT dst      = dst_ptr;
+    float2       * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
+    float2       * GGML_CUDA_RESTRICT dst_final_meta = dst_final_meta_ptr;
 
-    GGML_UNUSED_VARS(max_bias, m0, m1, n_head_log2, ne00, ne01, ne03, nb01, ne10, ne13, ne31, ne32, nb31, nb32);
+    GGML_UNUSED_VARS(KV_rows_ptr, max_bias, m0, m1, n_head_log2, ne00, ne01, ne03, s01, ne10, ne13, ne31, ne32, s31, s32, bias);
 
     static_assert(D % (2 * WARP_SIZE) == 0, "D must be divisible by 2*WARP_SIZE");
     constexpr int nwarps         = 4;
@@ -726,7 +728,7 @@ static __global__ void flash_attn_ext_vec_gqa(
 
 #pragma unroll
     for (int h = 0; h < GQA; ++h) {
-        const float2 * Q_h = (const float2 *) (Q + nb03 * sequence + nb02 * (head_base + h) + lane * elems_per_lane * sizeof(float));
+        const float2 * Q_h = Q + int64_t(s03) * sequence + int64_t(s02) * (head_base + h) + lane * h2_per_lane;
         __align__(16) float2 tmp[h2_per_lane];
 #pragma unroll
         for (int i = 0; i < h2_per_lane; i += 2) {
@@ -743,7 +745,7 @@ static __global__ void flash_attn_ext_vec_gqa(
 
     K += nb13 * sequence + nb12 * kv_head;
     V += nb23 * sequence + nb22 * kv_head;
-    const half * maskh = mask ? (const half *) (mask + nb33 * (sequence % ne33)) : nullptr;
+    const half * maskh = mask ? mask + s33 * (sequence % ne33) : nullptr;
 
     const int k_VKQ_max = min(ne11, KV_max ? KV_max[sequence * gridDim.x + blockIdx.x] : ne11);
     const int k_chunk   = (k_VKQ_max + gridDim.y - 1) / gridDim.y;
@@ -872,15 +874,16 @@ static __global__ void flash_attn_ext_vec_gqa(
         }
     }
 #else
-    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, dst_ptr, dst_meta_ptr, dst_final_meta_ptr, scale,
+    GGML_UNUSED_VARS(Q_ptr, K_ptr, V_ptr, mask_ptr, sinks_ptr, KV_max_ptr, KV_rows_ptr, dst_ptr, dst_meta_ptr, dst_final_meta_ptr, scale,
         max_bias, m0, m1, n_head_log2, logit_softcap,
         ne00, ne01, ne02, ne03,
-              nb01, nb02, nb03,
+              s01,  s02,  s03,
         ne10, ne11, ne12, ne13,
               nb11, nb12, nb13,
               nb21, nb22, nb23,
               ne31, ne32, ne33,
-              nb31, nb32, nb33);
+              s31,  s32,  s33,
+        bias);
     NO_DEVICE_CODE;
 #endif // FLASH_ATTN_AVAILABLE
 }
@@ -925,6 +928,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         constexpr size_t v_align = type_V == GGML_TYPE_F16 ? 16 : 2;
         if (Q->ne[1] == 1 && Q->ne[2] % K->ne[2] == 0 && gqa_ratio % 6 == 0 &&
                 max_bias == 0.0f && (!mask || mask->ne[2] == 1) &&
+                dst->src[5] == nullptr && !ggml_flash_attn_ext_has_indexed_bias(dst) &&
                 reinterpret_cast<uintptr_t>(Q->data) % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
                 reinterpret_cast<uintptr_t>(K->data) % k_align == 0 && K->nb[1] % k_align == 0 && K->nb[2] % k_align == 0 && K->nb[3] % k_align == 0 &&
                 reinterpret_cast<uintptr_t>(V->data) % v_align == 0 && V->nb[1] % v_align == 0 && V->nb[2] % v_align == 0 && V->nb[3] % v_align == 0) {
@@ -936,7 +940,7 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
             fattn_kernel_t fattn_kernel = logit_softcap == 0.0f ?
                 flash_attn_ext_vec_gqa<D, 6, type_K, type_V, false> :
                 flash_attn_ext_vec_gqa<D, 6, type_K, type_V, true>;
-            launch_fattn<D, 1, 6>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false);
+            launch_fattn<D, 1, 6, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false);
             return;
         }
     }
