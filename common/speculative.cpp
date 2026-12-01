@@ -1353,9 +1353,7 @@ public:
                     for (int32_t i = 0; i < n_chunk; ++i) {
                         const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
                         const int32_t bidx = batch_inject.add(0, p, seq_id, false);
-                        if (is_mrope) {
-                            batch_inject.tokens[bidx].pos = { p, p, p, 0 };
-                        }
+                        batch_inject.tokens[bidx].pos = { p, p, p, 0 };
                     }
                     llama_set_embeddings_dflash_inp_f16(ctx_dft, features_buf_f16.data(), n_chunk);
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
