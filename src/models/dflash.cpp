@@ -390,7 +390,7 @@ void llama_model_dflash::graph_base::build_inject_ctx_mix() {
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
     const int64_t n_target   = n_embd_inp / n_embd;
 
-    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp, &g.cparams);
+    auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp, &cparams);
     ggml_tensor * feats = build_inp_target_features(*this, *inp, n_embd_inp);
     res->add_input(std::move(inp));
 
