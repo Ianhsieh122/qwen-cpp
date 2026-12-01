@@ -672,7 +672,9 @@ if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/llama.cpp")
 endif()
 
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
-llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/llama.cpp")
+    llama_build_and_test(test-quantize-target.cpp  LABEL "main behavior backend"  LINK llama)
+endif()
 
 llama_build_and_test(test-kv-history.cpp)
 target_include_directories(test-kv-history PRIVATE ${PROJECT_SOURCE_DIR}/src)

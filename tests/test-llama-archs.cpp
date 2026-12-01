@@ -1500,11 +1500,6 @@ static int test_mtp_kvarn_routing(const size_t seed) {
         }
     }
 
-    llama_model_ptr unsupported = make_synthetic_mtp_model(LLM_ARCH_QWEN3NEXT, true, seed);
-    if (!unsupported) {
-        throw std::runtime_error("failed to create unsupported synthetic MTP model");
-    }
-
     if (arch_is_registered(LLM_ARCH_QWEN3NEXT)) {
         llama_model_ptr unsupported = make_synthetic_mtp_model(LLM_ARCH_QWEN3NEXT, true, seed);
         if (!unsupported) {
