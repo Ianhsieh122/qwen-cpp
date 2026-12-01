@@ -2573,7 +2573,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         if (cparams.pipeline_parallel &&
                 memory != nullptr &&
                 mctx != nullptr &&
-                !model.hparams.no_alloc &&
+                !model.no_alloc() &&
                 gtype == ctx_type_to_graph_type(cparams.ctx_type) &&
                 (cparams.kv_unified || ubatch.n_seqs_unq == cparams.n_seq_max) &&
                 ggml_backend_sched_get_n_reallocs(sched.get()) != reallocs_before) {
@@ -2808,6 +2808,8 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     // extract nextn embeddings (hidden state before the final output norm)
     if (t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
         const uint32_t n_embd = hparams.n_embd_out();
+        ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
+        GGML_ASSERT(backend_h != nullptr);
         if (t_h_nextn->type == GGML_TYPE_F16 && embd_nextn_f16.data) {
             GGML_ASSERT(n_outputs*n_embd <= (int64_t) embd_nextn_f16.size);
             ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_f16.data, 0, n_outputs*n_embd*sizeof(ggml_fp16_t));

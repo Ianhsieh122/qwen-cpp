@@ -97,7 +97,8 @@ jobs:
             cuda-cudart-dev-12-9 \
             cuda-driver-dev-12-9 \
             libcublas-dev-12-9 \
-            cuda-cccl-12-9
+            cuda-cccl-12-9 \
+            cuda-nvml-dev-12-9
           echo "/usr/local/cuda-12.9/bin" >> "$GITHUB_PATH"
           echo "CUDA_PATH=/usr/local/cuda-12.9" >> "$GITHUB_ENV"
           /usr/local/cuda-12.9/bin/nvcc --version
@@ -246,7 +247,7 @@ jobs:
             throw "Failed to fetch NVIDIA CUDA 12.9 redist manifest"
           }
 
-          $required = @("cuda_nvcc", "cuda_cudart", "libcublas", "cuda_cccl")
+          $required = @("cuda_nvcc", "cuda_cudart", "libcublas", "cuda_cccl", "cuda_nvml_dev")
           $optional = @("cuda_crt", "cuda_nvtx", "cuda_profiler_api", "libnvvm")
 
           foreach ($pkg in ($required + $optional)) {
