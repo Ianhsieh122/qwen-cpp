@@ -313,6 +313,23 @@ static void test_reasoning_budget_end_match() {
         llama_sampler_free(sampler);
     }
 
+    // budget=0 and the prompt already closes the block: the end tag ends forcing before the forced sequence
+    {
+        const std::vector<llama_tokens> end_nl = {{103, 101}, {101}};
+
+        auto * sampler = common_reasoning_budget_init(nullptr, start, end_nl, {103, 101}, 0, REASONING_BUDGET_IDLE);
+
+        llama_sampler_accept(sampler, 100); // FORCING
+        llama_sampler_accept(sampler, 101); // end tag from the prompt, DONE
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        const llama_tokens * matched = common_reasoning_budget_get_end_match(sampler);
+        GGML_ASSERT(matched != nullptr);
+        GGML_ASSERT(*matched == llama_tokens({101}));
+
+        llama_sampler_free(sampler);
+    }
+
     // forced_tokens not ending with a known end sequence records nothing
     {
         auto * sampler = common_reasoning_budget_init(nullptr, start, end, {102}, 0, REASONING_BUDGET_FORCING);
@@ -393,6 +410,45 @@ static void test_reasoning_budget_force_end_api() {
         GGML_ASSERT(common_reasoning_budget_force_end(sampler));
         GGML_ASSERT(get_forced_token(sampler, 102) == 102);
 
+        llama_sampler_free(sampler);
+    }
+
+    {
+        // Loop intervention closes reasoning without claiming the budget expired.
+        const llama_tokens start = {100};
+        const llama_tokens end = {101, 103};
+        const llama_tokens forced = {102, 101, 103};
+        auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 1);
+
+        GGML_ASSERT(common_reasoning_budget_force_end(sampler, /* include_message = */ false));
+        GGML_ASSERT(get_forced_token(sampler, 103) == 101);
+        llama_sampler_accept(sampler, 101);
+        auto * clone = llama_sampler_clone(sampler);
+        GGML_ASSERT(get_forced_token(clone, 103) == 103);
+        llama_sampler_accept(clone, 103);
+        GGML_ASSERT(common_reasoning_budget_get_state(clone) == REASONING_BUDGET_DONE);
+        GGML_ASSERT(*common_reasoning_budget_get_end_match(clone) == end);
+        llama_sampler_free(clone);
+        llama_sampler_accept(sampler, 103);
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_DONE);
+
+        // A later real budget expiry must still include the budget message.
+        llama_sampler_accept(sampler, 100);
+        llama_sampler_accept(sampler, 50);
+        GGML_ASSERT(get_forced_token(sampler, 103) == 102);
+        llama_sampler_reset(sampler);
+        GGML_ASSERT(common_reasoning_budget_force_end(sampler));
+        GGML_ASSERT(get_forced_token(sampler, 103) == 102);
+        llama_sampler_free(sampler);
+    }
+
+    {
+        const llama_tokens start = {100};
+        const llama_tokens end = {101};
+        const llama_tokens forced = {102};
+        auto * sampler = common_reasoning_budget_init(nullptr, {start}, {end}, forced, 64);
+        GGML_ASSERT(!common_reasoning_budget_force_end(sampler, /* include_message = */ false));
+        GGML_ASSERT(common_reasoning_budget_get_state(sampler) == REASONING_BUDGET_IDLE);
         llama_sampler_free(sampler);
     }
 

@@ -1,9 +1,12 @@
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
+#include "../ggml/src/ggml-cuda/fattn-kvarn-geometry-policy.h"
 #include "../ggml/src/ggml-cuda/fattn-kvarn-route-policy.h"
 
 static std::string read_file(const std::string & path) {
@@ -56,6 +59,16 @@ static std::string read_optional_file(const std::string & path) {
     return ss.str();
 }
 
+template<int D>
+static bool expect_split_shapes(const std::vector<std::array<int, 4>> & expected) {
+    std::vector<std::array<int, 4>> actual;
+    ggml_cuda_kvarn_visit_split_shapes<D>([&](auto shape) {
+        actual.push_back({shape.gqa, shape.split_tokens, shape.nwarps, shape.q_tile});
+        return false;
+    });
+    return expect(actual == expected, "KVarN split decode must preserve the tuned candidates and tie order");
+}
+
 int main(int argc, char ** argv) {
     bool ok = true;
 
@@ -73,6 +86,7 @@ int main(int argc, char ** argv) {
     const std::string kvarn = read_file(root + "/ggml/src/ggml-cuda/fattn-kvarn-dispatch.cu");
     const std::string cuda_backend = read_file(root + "/ggml/src/ggml-cuda/ggml-cuda.cu");
     const std::string cmake = read_file(root + "/ggml/CMakeLists.txt");
+    const std::string cuda_common_cmake = read_file(root + "/ggml/cmake/common.cmake");
     const std::string cuda_cmake = read_file(root + "/ggml/src/ggml-cuda/CMakeLists.txt");
     const std::string hip_cmake = read_optional_file(root + "/ggml/src/ggml-hip/CMakeLists.txt");
     const std::string musa_cmake = read_optional_file(root + "/ggml/src/ggml-musa/CMakeLists.txt");
@@ -324,18 +338,27 @@ int main(int argc, char ** argv) {
                  unpack_pair.find("uint64_t packed") != std::string::npos &&
                  count_occurrences(unpack_pair, "ggml_cuda_fattn_kvarn_decode_unpack<BITS>") == 0,
         "packed 3/5/6-bit pairs must share one word load instead of scalar reloads");
-    const std::string d128_decode = slice_between(kvarn_decode,
-            "} else if constexpr (D == 128) {",
-            "if (!best.use_split || best.n_splits <= 1)");
-    ok &= expect(!d128_decode.empty() &&
-                 d128_decode.find("decode_consider<D, 2, 64, 4") != std::string::npos &&
-                 d128_decode.find("decode_consider<D, 4, 64, 4") != std::string::npos,
-        "D128 split decode must offer exact GQA2/GQA4 CTA shapes");
-    ok &= expect(d128_decode.find("decode_consider<D, 2, 128, 8") != std::string::npos &&
-                 d128_decode.find("decode_consider<D, 4, 128, 8") != std::string::npos,
-        "D128 split decode must offer parallel split-128 CTA shapes");
-    ok &= expect(kvarn_decode.find("D == 128 && n_kv < 4096") != std::string::npos,
-        "D128 split-128 must retain split-64 for the measured shallow-context crossover");
+    ok &= expect_split_shapes<64>({
+        { 4, 64, 4, 1 }, { 4, 128, 8, 1 }, { 4, 128, 4, 1 },
+        { 6, 64, 4, 1 }, { 8, 64, 4, 1 }, { 6, 128, 8, 1 },
+        { 8, 128, 8, 1 }, { 6, 128, 4, 1 }, { 8, 128, 4, 1 },
+    });
+    ok &= expect_split_shapes<128>({
+        { 2, 64, 4, 1 }, { 4, 64, 4, 1 }, { 2, 128, 8, 1 },
+        { 4, 128, 8, 1 }, { 6, 64, 4, 1 }, { 8, 64, 4, 1 },
+    });
+    ok &= expect_split_shapes<256>({
+        { 6, 64, 8, 1 }, { 8, 64, 8, 1 }, { 6, 128, 8, 1 },
+        { 8, 128, 8, 1 }, { 6, 128, 8, 2 }, { 6, 128, 8, 3 },
+    });
+    ok &= expect_split_shapes<512>({
+        { 6, 64, 8, 1 }, { 8, 64, 8, 1 }, { 6, 64, 16, 1 },
+        { 8, 64, 16, 1 },
+    });
+    ok &= expect(kvarn_decode.find("n_kv < 4096") == std::string::npos &&
+                 kvarn_decode.find("n_kv < 32768") == std::string::npos &&
+                 kvarn_decode.find("ggml_cuda_kvarn_geometry_work") != std::string::npos,
+        "split candidates must use device occupancy and structural work instead of fixed context gates");
     ok &= expect(kvarn_decode.find("D == 128 && SPLIT_TOKENS == 128") != std::string::npos &&
                  count_occurrences(kvarn_decode, "STAGE_PAYLOAD ?") >= 3,
         "D128 split-128 must cooperatively stage packed K/V records");
@@ -347,6 +370,14 @@ int main(int argc, char ** argv) {
                  kvarn_dispatch.find("ggml_cuda_fattn_kvarn_device_capabilities") != std::string::npos &&
                  kvarn_dispatch.find("GGML_KVARN_TEST_FORCE_PORTABLE_FATTN") != std::string::npos,
         "HIP and CUDA must share capability-driven KVarN routing with a forced-portable override");
+    const std::string graph_compute = slice_between(cuda_backend,
+            "static enum ggml_status ggml_backend_cuda_graph_compute(",
+            "if (use_cuda_graph && cuda_graph_update_required)");
+    ok &= expect(graph_compute.find("cgraph->nodes[0]->ne[1] > 1") == std::string::npos &&
+                 graph_compute.find("ggml_cuda_graph_check_compability(cgraph)") != std::string::npos &&
+                 graph_compute.find("ggml_cuda_graph_update_required(cuda_ctx, cgraph)") != std::string::npos &&
+                 graph_compute.find("graph->warmup_complete = false") != std::string::npos,
+        "HIP prefill must use compatibility and stable-property warmup, not a blanket query-count bypass");
     const std::string cuda_native_ops = slice_between(cuda_backend,
             "static bool ggml_backend_cuda_kvarn_native_ops(",
             "static bool ggml_backend_cuda_kvarn_native_original_v(");
@@ -400,8 +431,11 @@ int main(int argc, char ** argv) {
     ok &= expect(cmake.find("GGML_CUDA_KVARN_DEFAULT_PAIR_COUNT EQUAL 15") != std::string::npos &&
                  cmake.find("GGML_CUDA_FA_HALF_QUANTS") == std::string::npos,
         "CMake must retain exactly the 15-pair default KVarN fast-decode policy without HALF");
-    ok &= expect((hip_cmake.empty() || hip_cmake.find("ggml_cuda_select_kvarn_fast_decode_sources") != std::string::npos) &&
-                 (musa_cmake.empty() || musa_cmake.find("ggml_cuda_select_kvarn_fast_decode_sources") != std::string::npos) &&
+    ok &= expect(cuda_cmake.find("ggml_cuda_fattn_instances(") != std::string::npos &&
+                 (hip_cmake.empty() || hip_cmake.find("ggml_cuda_fattn_instances(") != std::string::npos) &&
+                 (musa_cmake.empty() || musa_cmake.find("ggml_cuda_fattn_instances(") != std::string::npos) &&
+                 cuda_common_cmake.find("ggml_cuda_select_kvarn_fast_decode_sources(KVARN_SRCS") != std::string::npos &&
+                 cuda_common_cmake.find("list(APPEND SRCS ${KVARN_SRCS})") != std::string::npos &&
                  cmake.find("GGML_CUDA_KVARN_ALL_PAIR_COUNT 36") != std::string::npos &&
                  cmake.find("_selected_pair_count EQUAL _expected_pair_count") != std::string::npos,
         "shared CUDA/HIP/MUSA configuration must validate the selected KVarN pair matrix");
@@ -448,7 +482,7 @@ int main(int argc, char ** argv) {
                   kvarn_decode.find("load_ldmatrix(q_b") != std::string::npos &&
                   kvarn_decode.find("load_ldmatrix(p_b") != std::string::npos,
         "NVIDIA-fragment KVarN split decode must fail closed on HIP and MUSA");
-    ok &= expect(kvarn_wht.find("__shfl_xor_sync") != std::string::npos &&
+    ok &= expect(kvarn_wht.find("ggml_cuda_shfl_xor") != std::string::npos &&
                  kvarn_wht.find("ggml_cuda_get_physical_warp_size()") != std::string::npos &&
                  kvarn_wht.find("GGML_KVARN_TEST_FORCE_SHARED_WHT") != std::string::npos,
         "KVarN WHT must use physical-wave butterflies with a shared-memory oracle");

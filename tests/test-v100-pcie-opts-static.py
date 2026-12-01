@@ -65,24 +65,24 @@ def main() -> None:
         raise AssertionError("Volta MMA (256, 256, 64) must use tuned 256-thread 64-tile config")
 
     fattn = (ROOT / "ggml/src/ggml-cuda/fattn.cu").read_text(encoding="utf-8")
-    require(fattn, "gqa_ratio_eff=2", "fattn.cu Volta GQA routing comment should match effective 2-col tile")
-    require(fattn, "volta_mma_gqa_eff < 32", "fattn.cu Volta m8n8k4 MMA gate must enforce >= 32 cols")
+    require(fattn, "Q->ne[1] * ncols2 < 32", "fattn.cu Volta m8n8k4 MMA gate must enforce >= 32 cols")
     require(
         fattn,
-        "DKQ == 256 && DV == 256 && gqa_ratio > 4 && Q->ne[1] <= 16",
-        "fattn.cu Volta MMA switch must enable padded ncols2=8 for D=256 GQA>4 small batches",
+        "cc == GGML_CUDA_CC_VOLTA && Q->ne[0] == 256 && V->ne[0] == 256 && gqa_ratio > 4 && Q->ne[1] <= 16",
+        "fattn.cu Volta MMA ncols2 selector must enable padded ncols2=8 for D=256 GQA>4 small batches",
     )
+    require(fattn, "ggml_cuda_flash_attn_ext_sm70_small_t_supported", "fattn.cu missing Volta sm70 small-T FA dispatch")
 
     fattn_vec = (ROOT / "ggml/src/ggml-cuda/fattn-vec.cuh").read_text(encoding="utf-8")
     require(fattn_vec, "flash_attn_ext_vec_gqa", "fattn-vec.cuh missing GQA-sharing Split-K decode kernel")
     require(fattn_vec, "launch_fattn<D, 1, 6>", "fattn-vec.cuh missing D=256 GQA-6 launch_fattn dispatch")
 
     gdn_cu = (ROOT / "ggml/src/ggml-cuda/gated_delta_net.cu").read_text(encoding="utf-8")
-    require(gdn_cu, "const int prefix_end = n_tokens > K", "gated_delta_net.cu missing prefix/tail snapshot loop split")
-    require(gdn_cu, "gated_delta_net_cuda<128, false, keep_rs_t, true>", "gated_delta_net.cu missing S_v=128 float4 vectorization")
+    require(gdn_cu, "gdn_cols_per_warp = 4", "gated_delta_net.cu missing 4-col/warp GDN kernel")
+    require(gdn_cu, "gdn_replay_args", "gated_delta_net.cu missing speculative GDN replay support")
 
     delta_base = (ROOT / "src/models/delta-net-base.cpp").read_text(encoding="utf-8")
-    require(delta_base, "!cparams.fused_gdn_ch && n_seq_tokens > K", "delta-net-base.cpp missing chunked-prefix fallback under rollback")
+    require(delta_base, "build_recurrent_attn_replay", "delta-net-base.cpp missing recurrent replay support")
 
     cuda_cu = (ROOT / "ggml/src/ggml-cuda/ggml-cuda.cu").read_text(encoding="utf-8")
     require(cuda_cu, "static bool ggml_cuda_p2p_requested()", "ggml-cuda.cu must provide ggml_cuda_p2p_requested()")
@@ -131,7 +131,7 @@ def main() -> None:
 
     # Phase 2: 4-col/warp GDN + Volta sm_70 FP16 Tensor-Core chunked WY/UT GDN
     gdn_cu = (ROOT / "ggml/src/ggml-cuda/gated_delta_net.cu").read_text(encoding="utf-8")
-    for needle in ("K_COLS_PER_WARP", "warp_reduce_sum<sub_warp>", "launch_gated_delta_net_volta_chunked", "GGML_CUDA_GDN_VOLTA_MMA"):
+    for needle in ("gdn_cols_per_warp", "warp_reduce_sum<lanes_per_col>", "launch_gated_delta_net_volta_chunked", "GGML_CUDA_GDN_VOLTA_MMA"):
         require(gdn_cu, needle, f"gated_delta_net.cu missing Phase 2 optimization: {needle}")
     gdn_volta = (ROOT / "ggml/src/ggml-cuda/gated-delta-net-volta.cu").read_text(encoding="utf-8")
     for needle in ("VOLTA_MMA_AVAILABLE", "get_half2(M_reg[m])", "gated_delta_net_volta_chunked_kernel"):
@@ -141,7 +141,7 @@ def main() -> None:
     spec_cpp = (ROOT / "common/speculative.cpp").read_text(encoding="utf-8")
     for needle in ("llama_get_embeddings_nextn_f16", "llama_set_embeddings_nextn_inp_f16", "keep_rows", "use_h_f16"):
         require(spec_cpp, needle, f"speculative.cpp missing Phase 3 MTP optimization: {needle}")
-    for needle in ("LLAMA_MTP_H_FP16", "h_nextn_f16", "h_nextn_dev_alloc", "n_outputs_pp_final"):
+    for needle in ("LLAMA_MTP_H_FP16", "h_nextn_f16", "h_nextn_stage_dev_alloc", "n_outputs_pp_final"):
         require(ctx_cpp, needle, f"llama-context.cpp missing Phase 3 MTP optimization: {needle}")
     require(graph_h, "embeddings_nextn_fp16", "llama-graph.h allow_reuse missing embeddings_nextn_fp16 check")
 
@@ -203,7 +203,7 @@ def main() -> None:
     require(ctx_cpp, "ggml_backend_sched_get_n_reallocs", "llama-context.cpp missing full-n_kv pipeline re-prime")
     srv_ctx_cpp = (ROOT / "tools/server/server-context.cpp").read_text(encoding="utf-8")
     require(srv_ctx_cpp, "prompt_cache.can_admit", "server-context.cpp missing prompt_save pre-copy admission check")
-    require(srv_ctx_cpp, "try_clear_idle_slots(ret->id)", "server-context.cpp missing unified-KV prompt_load idle-slot retry")
+    require(srv_ctx_cpp, "cache_idle_slots(slot.id)", "server-context.cpp missing unified-KV prompt_load idle-slot retry")
 
 
 if __name__ == "__main__":

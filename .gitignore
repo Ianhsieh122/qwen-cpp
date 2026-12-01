@@ -57,6 +57,8 @@
 /rpc-server
 /out/
 /tmp/
+# Generated assets and dependencies left behind by the upstream UI relocation.
+/tools/ui/
 /autogen-*.md
 /common/build-info.cpp
 
@@ -100,6 +102,9 @@
 # Python
 
 /.venv
+/.pytest_cache/
+*.pyc
+*.pyo
 __pycache__/
 */poetry.lock
 poetry.toml

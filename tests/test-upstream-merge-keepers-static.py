@@ -268,26 +268,36 @@ def main() -> None:
     if "case LLM_ARCH_DFLASH:" in null_memory_arches:
         raise AssertionError("DFlash requires its own KV cache; routing it to null memory crashes graph reservation")
     mtp_hybrid_qwen = create_memory.split("const bool mtp_on_hybrid_qwen", 1)[1].split(";", 1)[0]
-    require(
-        mtp_hybrid_qwen,
-        "arch == LLM_ARCH_QWEN4EXP",
-        "Qwen4Exp MTP must use a plain attention cache rather than the target hybrid cache",
-    )
-    require(
-        create_memory,
-        "params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && arch == LLM_ARCH_QWEN4EXP",
-        "only the Qwen4Exp MTP cache may opt out of quantized-cache activation rotation",
-    )
+    if "arch == LLM_ARCH_QWEN4EXP" in mtp_hybrid_qwen:
+        raise AssertionError("Qwen4Exp MTP requires its owned hybrid/QSA indexer, not a plain dense cache")
+    require(create_memory, "arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP",
+            "Qwen4Exp MTP must select only its draft attention/indexer layer")
+    if qwen4exp_path.is_file():
+        require(qwen4exp, 'qwen4exp_shared_model(cparams, model, "token_embd")',
+                "shared Qwen4Exp MTP must borrow the target embedding")
+        require(qwen4exp, 'qwen4exp_shared_model(cparams, model, "output")',
+                "shared Qwen4Exp MTP must borrow the target output projection")
+    arch_tests = (ROOT / "tests/test-llama-archs.cpp").read_text(encoding="utf-8")
+    for needle in ("draft->tok_embd = nullptr;", "draft->output = nullptr;",
+                   "dynamic_cast<llama_memory_hybrid_idx *>"):
+        require(arch_tests, needle, "shared MTP reservation needs a missing-global-tensor regression")
 
     dflash = (ROOT / "src/models/dflash.cpp").read_text(encoding="utf-8")
     if dflash.count("Kcur = llama_mul_mat_hadamard(ctx0, Kcur") != 2:
         raise AssertionError("DFlash must rotate injected K for both base and ISWA quantized caches")
     if dflash.count("Vcur = llama_mul_mat_hadamard(ctx0, Vcur") != 2:
         raise AssertionError("DFlash must rotate injected V for both base and ISWA quantized caches")
-    injection = dflash.split("// KV cache injection", 1)[1].split("// tok_embd from the target model", 1)[0]
-    if injection.count("build_kv_store(") != 2:
+    store, injection = dflash.split("void llama_model_dflash::graph_base::store_inject_kv(", 1)[1].split(
+        "// KV cache injection", 1
+    )
+    injection = injection.split("ggml_tensor * llama_model_dflash::graph_base::build_inp_tokens", 1)[0]
+    if store.count("build_kv_store(") != 2:
         raise AssertionError("DFlash base and iSWA injection must use the generic body+exact-tail KV store helper")
-    if "->cpy_k(" in injection or "->cpy_v(" in injection:
+    require(store, "inp_attn_iswa->get_tail_idxs(is_swa)", "DFlash iSWA injection must pass its subcache tail rows")
+    require(store, "self_tail_idxs", "DFlash base injection must pass its tail rows")
+    if injection.count("store_inject_kv(Kcur, Vcur, il)") != 2:
+        raise AssertionError("DFlash fused and layer-local injections must share the tail-aware store")
+    if any(call in store or call in injection for call in ("->cpy_k(", "->cpy_v(")):
         raise AssertionError("DFlash injection must not bypass exact-tail storage with direct body-only writes")
 
     server_context = (ROOT / "tools/server/server-context.cpp").read_text(encoding="utf-8")
@@ -310,7 +320,7 @@ def main() -> None:
     )
     require(
         draft_init,
-        "llama_model_load_from_file(model_path.c_str(), mparams)",
+        "common_model_load(params.speculative.draft.mparams.get_paths(), mparams)",
         "standalone draft loading must open the configured draft GGUF rather than the target GGUF",
     )
 
@@ -337,7 +347,7 @@ def main() -> None:
         require(container, "upstream DFlash and KVarN", f"{dockerfile} advertises a stale feature set")
 
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    require(agents, "50 standard vector pairs", "AGENTS.md does not describe the v0.4.0 CUDA policy")
+    require(agents, "51 standard vector pairs", "AGENTS.md does not describe the current CUDA policy")
     require(agents, "draft-dflash", "AGENTS.md does not describe upstream DFlash")
     if "GPU ring" in agents or "profit and fringe" in agents:
         raise AssertionError("AGENTS.md still describes removed speculative systems")

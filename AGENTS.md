@@ -52,11 +52,11 @@ cmake -B build -DGGML_METAL=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-The default CUDA FlashAttention build contains 50 standard vector pairs and 15
+The default CUDA FlashAttention build contains 51 standard vector pairs and 15
 balanced KVarN fast-decode pairs. The standard quant matrix follows the same
-bit-pair rules as KVarN and adds homogeneous F16/F16 and BF16/BF16 tail pairs.
+bit-pair rules as KVarN and adds homogeneous F16/F16, BF16/BF16, and FP8/FP8 pairs.
 `GGML_CUDA_FA_ALL_QUANTS=ON` expands those to
-169 standard pairs and all 36 ordered KVarN bit pairs.
+196 standard pairs and all 36 ordered KVarN bit pairs.
 `GGML_CUDA_KVARN=OFF` omits all dedicated CUDA KVarN kernels and templates.
 `GGML_CUDA_FA_HALF_QUANTS` no longer exists. Valid KVarN pairs outside the fast
 matrix use descriptor-native MMA fallback.
@@ -107,11 +107,19 @@ Key binaries are `llama-server`, `llama-cli`, `llama-bench`, and
   attention shaders.
 - `tools/server/server-adaptive-dm.h` - profit adaptive draft-max controller.
 - `tools/server/server-loop-guard.cpp` / `.h` - reasoning loop detection.
+- `src/llama-sinq.cpp` / `.h` - offline SINQ-derived column preconditioning.
+  Weight encoding and inference use unchanged standard Q3_K/Q4_K paths.
+- `src/llama-quant.cpp`, `src/llama-model.cpp`, and `src/llama-graph.cpp` -
+  Qwen3.5 eligibility, versioned channel companions, and base-only activation
+  scaling with original LoRA inputs. Sidecar GGUFs require BeeLlama despite
+  their standard weight type IDs.
 ### Key Docs
 
 - `docs/beellama-features.md` - fork feature and compatibility matrix.
 - `docs/beellama-args.md` - Bee arguments, aliases, and removals.
 - `docs/preset.md` - INI preset format.
+- `docs/sinq.md` - SINQ conditioning, optimizer and activation-export options,
+  v2 companion format, CPU/CUDA limits and portability warning.
 
 ### Invariants
 
@@ -161,6 +169,15 @@ build/bin/llama-server -m target.gguf \
 
 KLD comparisons use matching `-b` and `-ub` values for the baseline and
 candidate. Record both values with every result.
+
+Q_K conditioning regressions live in `tests/test-qk-sinq-numeric.cpp`,
+`test-qk-sinq-model.cpp`, `test-qk-sinq-graph.cpp`, and
+`test-qk-sinq-backend.cpp`; registration is in `tests/CMakeLists.txt`.
+`gguf-py/tests/test_qk_sinq.py` checks standard payload/companion inspection.
+`tests/test-perplexity-full.cpp` covers the full-corpus reference and comparison
+math used by `tools/perplexity/perplexity.cpp`. `--ppl-full` scores all N-1
+corpus targets; matched BF16 self-comparisons measure its compact-reference
+floor before candidate KLD is interpreted.
 
 ## Git Conventions
 

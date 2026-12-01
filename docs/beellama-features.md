@@ -1,8 +1,15 @@
-# BeeLlama v0.4.7 features
+# BeeLlama v0.5.1 features
 
-BeeLlama v0.4.7 keeps a small fork surface on top of upstream llama.cpp. Use
+BeeLlama v0.5.1 keeps a small fork surface on top of upstream llama.cpp. Use
 this page to choose a feature; use the [argument reference](beellama-args.md)
 for exact names, environment variables, defaults, and validation ranges.
+
+## SINQ offline quantization optimizer
+
+SINQ preconditions Qwen3.5 weights before standard IQ/Q quantization, using
+fixed settings or an offline per-tensor optimizer. **Conditioned GGUFs require
+BeeLlama.** See the [SINQ feature guide](sinq.md) for the mechanism, supported
+codecs, arguments, configuration schemas, activation export and execution limits.
 
 ## KVarN target KV cache
 
@@ -403,6 +410,15 @@ batching and impose no Bee-specific 64-token cadence. `cache_prompt=false`,
 slot eviction, corrupt or incompatible state, and the absence of one common
 target/draft/speculative plan remain reason-coded misses.
 
+For structured KVarN prompts, mid-prompt checkpoints move to
+`floor(user_start / group) * group`, provided that boundary is nonzero.
+These seam anchors obey `--checkpoint-min-step` and the per-slot FIFO
+checkpoint cap; the last user seam is exempt from the spacing requirement.
+A retained seam anchor is less than one descriptor group before its user
+boundary, but this does not guarantee a one-group limit on total follow-up
+replay. Standard/recurrent cache scheduling, raw/unstructured periodic anchors,
+snapped end anchors, and the checkpoint alignment guard remain unchanged.
+
 RAM entries are immutable and repeatably restorable. Admission serializes a
 self-contained target/draft/speculative candidate before publishing it and
 clears an idle unified slot only after admission succeeds. Restore prepares and
@@ -505,6 +521,10 @@ BeeLlama v0.3.x sessions and its v11 KVarN state are intentionally incompatible
 with the v0.4.0 cache type IDs and logical-record format. Restore fails closed;
 there is no compatibility reinterpretation or migration shim.
 
+Recurrent rollback contexts that use GDN replay require replay-format state.
+Restoring an older snapshot-format file into one of these contexts fails
+before changing the live cache. Reprocess the prompt to regenerate the state.
+
 Restore is transactional for both host and on-device readers. Tensor writes and
 KVarN metadata remain private until the complete frame, dimensions, layer set,
 and payload lengths validate; any error cancels staged work and leaves the live
@@ -512,6 +532,14 @@ destination usable. Deferred standard-tail copy reports allocation/transfer
 preparation and compute failures distinctly. A failed destination may be
 evicted as cleanup, but state save, the next decode, sequence reuse, and server
 handoff cannot observe it as a completed copy.
+
+Disk slot saves include checkpoint metadata and the live owned-draft and
+speculative continuation state. Restore prepares target, owned draft, and
+speculative state before publishing any component. A malformed draft appendix
+rejects the restore without publishing the target. Shared draft KV is never
+serialized or restored independently. A legacy target-only file used with an
+owned draft requires full prompt reevaluation rather than reusing a mismatched
+draft epoch.
 
 ### Backend routes
 
@@ -636,6 +664,16 @@ The loop guard detects periodic repetition in hidden reasoning. Its default
 ends generation. Separately, an opted-in streaming chat completion can receive
 a `reasoning_end` action through `/v1/chat/completions/control`.
 
+N-gram dominance requires at least three non-overlapping occurrences of a
+matching n-gram before counting its coverage. A guard force-close emits the
+reasoning end tag without the budget-exhaustion message. Reasoning-token usage
+remains available with the guard set to `off`.
+
+When the guard intervenes, native completions and OpenAI-compatible chat
+completions include a `loop_guard` event with the detector, coverage, action,
+and intervention count. Streaming chat responses attach it to the final
+finish-reason chunk, independently of `stream_options.include_usage`.
+
 ### When to use them
 
 Use the guard for models that can become trapped in long repeated reasoning.
@@ -713,6 +751,8 @@ model, corpus, context, and batching constant.
 - [`--save-all-logits`](beellama-args.md#kld-measurement)
 - [`--kl-divergence`](beellama-args.md#kld-measurement)
 - [`--kl-divergence-base`](beellama-args.md#kld-measurement)
+- [`--ppl-full`](beellama-args.md#kld-measurement)
+- [`--kld-token-output`](beellama-args.md#kld-measurement)
 - Upstream `-c`, `-b`, and `-ub`
 
 ### Measurement and validation
@@ -722,6 +762,14 @@ the same evaluation tokens, logical batch, and physical ubatch. Treat a nonzero
 process exit as a failed measurement rather than a score.
 
 ### Known limitations
+
+`--ppl-full` scores all N-1 next-token targets from the tokenized corpus,
+including the remainder and targets across context boundaries. State resets
+every context, with no overlap or per-context BOS replacement. With a BF16
+reference it measures full-vocabulary `KL(P_BF16 || P_candidate)` and can write
+ordered per-token TSV using `--kld-token-output`. The compact reference
+approximates probabilities, so measure a matched BF16 self-comparison floor
+before interpreting small differences.
 
 The base file is tied to its vocabulary, evaluation tokens, and context size.
 It is a measurement artifact, not a portable model format.

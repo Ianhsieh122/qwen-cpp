@@ -86,7 +86,10 @@ llama-server -m target.gguf --spec-type draft-dflash \
 Model-backed draft contexts inherit the target logical batch capacity configured
 with `--batch-size` (`-b`). Use `--spec-draft-ubatch-size N` (`-ubd N`) to set an
 independent physical capacity; its environment variable is
-`LLAMA_ARG_SPEC_DRAFT_UBATCH_SIZE`. Without an explicit override, the draft
+`LLAMA_ARG_SPEC_DRAFT_UBATCH_SIZE`. Upstream's `--spec-draft-n-ubatch N`
+(`LLAMA_ARG_SPEC_DRAFT_N_UBATCH`) sets the same capacity for positive values;
+its explicit `0` inherits the target's physical ubatch. Omitting both options
+retains Bee's automatic policy. Without an explicit override, the draft
 ubatch defaults to 128; for DFlash/DSpark it grows to
 `max(128, parallel * (n_max + 1))` to fit all slots' noise blocks in one decode.
 An explicit
@@ -138,11 +141,23 @@ llama-server -m Qwen3-4B.gguf -md Qwen3-4B-DSpark.gguf \
 
 `--spec-draft-n-max` is clamped to the draft model's trained block size.
 
-`--spec-draft-conf-min P` truncates each drafted block at the first position whose predicted
-acceptance (from the draft's confidence head, if present) falls below `P` (default 0 = disabled).
+`--spec-draft-p-min P` truncates each drafted block at the first position whose predicted
+acceptance (from the draft's confidence head) falls below `P` (default 0 = disabled).
+Values above 0 require a draft with a confidence head.
 
-Currently only drafts with a Qwen3 backbone are supported; support for other backbones
-(e.g. Gemma4) is planned.
+Inkling 2 ships its DSpark drafter as `mtp.safetensors` in the model directory. Export it from a local
+checkpoint with `--dspark`; the converter also reads the target's lm head and embedding norm from there:
+
+```bash
+python convert_hf_to_gguf.py /path/to/Inkling-2-Mini --dspark --outtype bf16 --outfile Inkling-2-Mini-DSpark.gguf
+
+llama-server -m Inkling-2-Mini.gguf -md Inkling-2-Mini-DSpark.gguf \
+    --spec-type draft-dspark --spec-draft-n-max 3 -fa on --jinja
+```
+
+The Inkling 2 drafter supports `--spec-draft-sampling probabilistic`:
+at a positive request temperature, each drawn token conditions the next one, and the target verifies the draft by
+rejection sampling.
 
 See:
 
@@ -284,6 +299,9 @@ Use exactly one of these options:
 --spec-draft-ubatch-size, -ubd          N
                                         physical maximum batch size for the draft context (default: 128 or larger for parallel DFlash/DSpark)
                                         (env: LLAMA_ARG_SPEC_DRAFT_UBATCH_SIZE)
+--spec-draft-n-ubatch                   N
+                                        same positive draft capacity; explicit 0 inherits the target --ubatch-size
+                                        (env: LLAMA_ARG_SPEC_DRAFT_N_UBATCH)
 --spec-draft-p-split, --draft-p-split   P
                                         speculative decoding split probability (default: 0.10)
                                         (env: LLAMA_ARG_SPEC_DRAFT_P_SPLIT)

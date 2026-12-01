@@ -4,28 +4,27 @@
 #include "fattn-common.cuh"
 #include "fattn-mma-kvarn-load.cuh"
 #include "mma.cuh"
+#include "fattn-mma-f16.cuh"
+#include "fattn-kvarn-geometry-policy.h"
 
 using namespace ggml_cuda_mma;
 
 static constexpr int GGML_CUDA_FATTN_KVARN_DECODE_THREADS = 256;
 
-// Сколько блоков на мультипроцессор требовать от компилятора. Ядро упирается в
-// регистры, а не в shared и не в нити: замер на sm_86 (cuobjdump) для нашей
-// формы D=256, MAX_GQA=6, NWARPS=8, k5/v5 даёт REG:80 SHARED:12864 при 256
-// нитях, то есть 65536/(80*256) = 3 блока против 7 по shared и 6 по нитям.
-// Три блока по восемь варпов — 24 варпа из 48, ровно половина занятости.
-//
-// Авторы оригинальной KVarN пришли к тому же диагнозу (упор в пропускную
-// способность L1/TEX при занятости, ограниченной регистрами) и лечили его не
-// конвейеризацией, а наоборот — потолком на регистры ради большего числа
-// резидентных блоков: у них это дало -27% времени ядра и +7..8% сквозной
-// скорости. Здесь тот же приём: 4 блока требуют уложиться в 64 регистра.
-//
-// На численный результат не влияет: распределение регистров не меняет ни
-// набор операций, ни их порядок. Возможные спиллы в локальную память точны.
-#ifndef GGML_CUDA_FATTN_KVARN_DECODE_MIN_BLOCKS
-#define GGML_CUDA_FATTN_KVARN_DECODE_MIN_BLOCKS 4
+// Preserve the sm86/sm120 compiler policy on the matching 1536-thread SMs.
+// Other targets inherit the upstream MMA occupancy target for this head width;
+// runtime selection still queries occupancy of the actual KVarN specialization.
+template<int D, int NWARPS>
+static constexpr __device__ int ggml_cuda_fattn_kvarn_decode_min_blocks() {
+#ifdef GGML_CUDA_FATTN_KVARN_DECODE_MIN_BLOCKS
+    return GGML_CUDA_FATTN_KVARN_DECODE_MIN_BLOCKS;
+#elif defined(__CUDA_ARCH__)
+    return ggml_cuda_kvarn_min_blocks(__CUDA_ARCH__, NWARPS * 32,
+        ggml_cuda_fattn_mma_get_config(D, D, 8).occupancy);
+#else
+    return ggml_cuda_fattn_mma_get_config(D, D, 8).occupancy;
 #endif
+}
 static constexpr int GGML_CUDA_FATTN_KVARN_DECODE_CHUNK   = 16;
 
 static __device__ __forceinline__ bool ggml_cuda_fattn_kvarn_decode_group_from_record(
@@ -236,12 +235,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_kvarn_decode_unpack2(
 // стоит только лишнего аккумулятора. Порядок суммирования внутри каждой
 // строки не меняется, поэтому результат побитово тот же.
 template<int D, int MAX_GQA, int SPLIT_TOKENS, int NWARPS, int K_BITS, int V_BITS, int Q_TILE = 1>
-// Потолок нитей на мультипроцессор у sm_86 равен 1536, поэтому требовать четыре
-// блока можно только пока NWARPS*32*4 в него укладывается. При NWARPS=16 это 2048,
-// и ptxas молча игнорирует указание целиком — берём максимум допустимого.
-__launch_bounds__(NWARPS * 32,
-    (1536 / (NWARPS * 32)) < GGML_CUDA_FATTN_KVARN_DECODE_MIN_BLOCKS ?
-        (1536 / (NWARPS * 32)) : GGML_CUDA_FATTN_KVARN_DECODE_MIN_BLOCKS)
+__launch_bounds__(NWARPS * 32, (ggml_cuda_fattn_kvarn_decode_min_blocks<D, NWARPS>()))
 static __global__ void ggml_cuda_fattn_kvarn_decode_mma_kernel(
         const char * Q,
         const ggml_cuda_fattn_kvarn_desc * k_descs,
@@ -712,7 +706,7 @@ static __global__ void ggml_cuda_fattn_kvarn_decode_mma_kernel(
         }
 #pragma unroll
         for (int offset = 8; offset > 0; offset >>= 1) {
-            m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, offset, 16));
+            m = fmaxf(m, __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, m, offset, 16));
         }
 
         float denom = 0.0f;
@@ -726,7 +720,7 @@ static __global__ void ggml_cuda_fattn_kvarn_decode_mma_kernel(
         }
 #pragma unroll
         for (int offset = 8; offset > 0; offset >>= 1) {
-            denom += __shfl_xor_sync(0xFFFFFFFFu, denom, offset, 16);
+            denom += __shfl_xor_sync(GGML_CUDA_FULL_THREAD_MASK, denom, offset, 16);
         }
         if (h < MAX_GQA && lane_h == 0) {
             m_sh[qt][h] = m;
@@ -862,7 +856,7 @@ static __global__ void ggml_cuda_fattn_kvarn_decode_mma_kernel(
                 }
             }
         }
-        __syncwarp();
+        ggml_cuda_fattn_kvarn_mma_syncwarp();
     }
     __syncthreads();
 
@@ -962,18 +956,6 @@ static void ggml_cuda_fattn_kvarn_decode_consider(
             MAX_GQA != only_gqa)) {
         return;
     }
-    // On RTX 3090, split-64 is 1.8% faster at 16K for a single query, while
-    // split-128 is 0.6% faster at 32K and 4.5% faster at 64K. Multi-query
-    // verification keeps split-128 at shorter depths because it enables query
-    // tiling and avoids duplicated partial-output traffic.
-    if constexpr (SPLIT_TOKENS == 128) {
-        // A D128 CTA can assign its eight warps to both halves of the record;
-        // wider heads keep the measured deep-context crossover.
-        if (n_q == 1 && ((D == 128 && n_kv < 4096) ||
-                (D != 128 && n_kv < 32768))) {
-            return;
-        }
-    }
     const int gqa_ratio = n_q_heads / n_kv_heads;
     const int n_splits = ggml_cuda_fattn_kvarn_decode_div_up_i64(n_kv, SPLIT_TOKENS);
     const int n_gqa_blocks = ggml_cuda_fattn_kvarn_decode_div_up_i64(gqa_ratio, MAX_GQA);
@@ -997,89 +979,20 @@ static void ggml_cuda_fattn_kvarn_decode_consider(
     const int wave_efficiency_percent =
         ggml_cuda_fattn_kvarn_decode_wave_efficiency_percent(blocks_total, blocks_per_wave, &n_waves);
 
-    // Upstream queries actual occupancy, then scores wave efficiency inside one kernel family.
-    // KVarN is choosing between different CTA shapes; when split/combine work is equal, the
-    // occupancy result is the architectural signal, and wave efficiency is secondary.
-    // Вес эффективности волны зависит от того, сколько волн вообще будет.
-    //
-    // Прежняя постоянная 10000 делала четыре процентных пункта эффективности
-    // дороже, чем двукратное сокращение числа сплитов, и геометрия на 64 токена
-    // выигрывала всегда:
-    //
-    //   n_kv=65024: split=64  волн=25 эффективность=99% оценка=4987984
-    //               split=128 волн=13 эффективность=95% оценка=4948492
-    //
-    // Замер показывает обратное: принудительный сплит 128 даёт 29.70 против
-    // 28.36 tok/s на одном слоте, то есть +4.7% при побитово том же выводе.
-    // Причина в том, что у блока есть постоянная цена — загрузка Q, осей,
-    // последовательный расчёт zq, барьеры подготовки, — и она не зависит от
-    // длины сплита. Вдвое меньше блоков означает вдвое меньше этой цены.
-    //
-    // Потеря на хвосте последней волны стоит своего веса только когда волн
-    // мало: при десятке волн недогруз последней размазан по всем и почти ничего
-    // не стоит. Порог в четыре волны отделяет «параллелизма с запасом» от «его в
-    // обрез».
-    //
-    // Вес подобран по ЗАМЕРЕННЫМ значениям, а не по предполагаемым. Отладка
-    // маршрутов на реальной нагрузке (n_kv=65024, один слот, D=256, k5/v5):
-    //
-    //   сплит  64: сплитов 1016, блоков на SM 4, эффективность 95%, волн 13
-    //   сплит 128: сплитов  508, блоков на SM 4, эффективность 88%, волн  7
-    //
-    // Разрыв по эффективности семь пунктов, поэтому при весе 100 выигрывал
-    // сплит 64 с перевесом 192 — а замер показывает обратное: 32.51 против
-    // 31.00 tok/s в пользу 128. То есть эффективность волны была переоценена
-    // как минимум в этом отношении. При весе 10 сплит 128 побеждает на всех
-    // глубинах от 40 тысяч до 130 тысяч и при одном и при двух слотах, с
-    // перевесом не меньше 312.
-    //
-    // Осторожно: 100 давало верный ответ почти везде и ошибалось лишь в узком
-    // окне около n_kv=65024 при одном слоте. Проверять такие пороги надо
-    // отладкой маршрутов на реальной нагрузке, а не подстановкой в формулу:
-    // именно подстановка предполагаемого числа блоков (8 вместо истинных 4)
-    // и увела оценку.
-    // ОЦЕНКА КАНДИДАТА. Прежняя ставила первым слагаемым число резидентных
-    // блоков с весом миллион, а эффективность волны и число сплитов — мелкими
-    // поправками. Это оказалось неверной моделью, и вот на каких замерах она
-    // сломалась (глубина 60000, D=256, kvarn5, MTP n_max 2):
-    //
-    //   тайл 1, сплит 128: блоков на SM 4, волн 18 -> 46.90 tok/s
-    //   тайл 2, сплит 128: блоков на SM 4, волн 12 -> 49.84
-    //   тайл 3, сплит 128: блоков на SM 3, волн  8 -> 53.42
-    //
-    // Тайл на три строки ЛУЧШИЙ, хотя резидентных блоков у него меньше. Прежняя
-    // оценка отвергла бы его: штраф за блок (миллион) перевешивал любую премию.
-    //
-    // Верная величина — число волн. Оно уже содержит в себе и занятость, и
-    // число блоков: waves = blocks_total / (nsm * blocks_per_sm), а blocks_total
-    // падает вместе с шириной тайла. Время ядра пропорционально волнам, и это
-    // подтверждается: 18 / 12 / 8 волн против 46.90 / 49.84 / 53.42 tok/s при
-    // доле внимания около четверти шага.
-    //
-    // Одних волн, однако, мало. Буфер частичных сумм имеет размер
-    // n_splits * n_q * n_q_heads * D, то есть пропорционален числу сплитов, и
-    // его запись плюс чтение объединяющим ядром — настоящий трафик памяти.
-    // Замер при РАВНЫХ волнах (12 против 12, n_q = 2): сплит 128 даёт 46.14,
-    // сплит 64 при том же числе волн — 27.58. Разница целиком в этом буфере.
-    // Поэтому число сплитов входит отдельным штрафом.
-    //
-    // Вес штрафа выбран осторожно: 4000 за сплит означает, что удвоение числа
-    // сплитов при n_kv=60000 стоит примерно двух волн. Замер говорит, что стоит
-    // больше, но направление важнее величины, а заниженный вес безопаснее.
-    //
-    // Проверка формулы на всех имеющихся замерах:
-    //   n_q=1: сплит 64 (волн 13, сплитов 1016) против 128 (волн 7, сплитов 508)
-    //          -> 128 выигрывает; замер: 32.51 против 31.00 в пользу 128. Верно.
-    //   n_q=2: тайл1/128 (волн 12, сплитов 470) против тайл2/64 (волн 12, 938)
-    //          -> 128 выигрывает; замер: 46.14 против 27.58. Верно.
-    //   n_q=3: тайл3 (волн 8) > тайл2 (волн 12) > тайл1 (волн 18). Верно.
-    const int64_t score =
-        - (int64_t) n_waves * 1000000
-        - (int64_t) n_splits * 4000
-        + (int64_t) wave_efficiency_percent * 100
-        - (int64_t) n_gqa_blocks * 10;
-
-    if (score > best_score) {
+    // Unlike upstream's same-kernel split search, candidates here have
+    // different tile loops. Rank their structural work using actual resident
+    // capacity, then prefer less partial-output/combine traffic on ties.
+    const int64_t score = -ggml_cuda_kvarn_geometry_work(
+        n_waves, SPLIT_TOKENS, D, NWARPS, n_gqa_blocks);
+    const int64_t best_blocks_total = best.use_split ?
+        (int64_t) best.n_splits * n_kv_heads * best.n_gqa_blocks *
+            ggml_cuda_fattn_kvarn_decode_div_up_i64(n_q, best.q_tile) * n_stream : 0;
+    const bool populated = blocks_total >= 2LL * blocks_per_wave;
+    const bool best_populated = best_blocks_total >= 2LL * nsm * best.max_blocks_per_sm;
+    if (!best.use_split || ggml_cuda_kvarn_geometry_better(
+            -score, -best_score, n_splits, best.n_splits,
+            wave_efficiency_percent, best.wave_efficiency_percent,
+            populated, best_populated)) {
         best_score = score;
         best.use_split = true;
         best.split_tokens = SPLIT_TOKENS;
@@ -1115,94 +1028,13 @@ ggml_cuda_fattn_kvarn_decode_geometry ggml_cuda_fattn_kvarn_decode_select(
     // A second pass below may still select a wider query tile without changing
     // that partition.
     const int n_q_geometry = 1;
-    if constexpr (D == 64) {
-        ggml_cuda_fattn_kvarn_decode_consider<D, 4, 64, 4, K_BITS, V_BITS>(
+    ggml_cuda_kvarn_visit_split_shapes<D>([&](auto shape) {
+        using shape_t = decltype(shape);
+        ggml_cuda_fattn_kvarn_decode_consider<D, shape_t::gqa, shape_t::split_tokens, shape_t::nwarps,
+            K_BITS, V_BITS, shape_t::q_tile>(
             best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 4, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 4, 128, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 64, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 64, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 128, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-    } else if constexpr (D == 512) {
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 64,  8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 64,  8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 64, 16, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 64, 16, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-    } else if constexpr (D == 256) {
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 64, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 64, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        // Сплит на 128 токенов совпадает с группой записи: постоянная цена
-        // блока (загрузка Q, осей, последовательный расчёт zq, барьеры)
-        // раскладывается на вдвое большее число токенов, а число сплитов —
-        // и вместе с ним буфер частичных сумм и работа объединения — вдвое
-        // падает. Разделяемой памяти нужно на ~5 КиБ больше, четыре блока на
-        // мультипроцессор при этом сохраняются.
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        // Тайл на две строки запроса — ТОЛЬКО со сплитом 128, и вот почему.
-        //
-        // Буфер частичных сумм имеет размер n_splits * n_q * n_q_heads * D: он
-        // пропорционален числу сплитов. Сплит 64 удваивает число сплитов, а
-        // значит и запись этого буфера, и его чтение объединяющим ядром. При
-        // n_kv=60000, n_q=2, 24 головах и D=256 это 46 МБ против 23 на каждый
-        // вызов внимания.
-        //
-        // ЗАМЕРЕНО. Первая версия правки сажала тайл на сплит 64, потому что там
-        // хватало разделяемой памяти. При РАВНОМ числе блоков и равном числе
-        // волн (12 против 12, n_q=2, глубина 60000) она дала 27.58 против 46.14
-        // tok/s: лишний трафик буфера съел всю экономию на распаковке и добавил
-        // сверху. Экономия на распаковке реальна, но она вдвое меньше того, что
-        // стоит удвоение частичных сумм.
-        //
-        // Бюджет разделяемой памяти при сплите 128 (числа из cuobjdump):
-        //   MAX_GQA 6, тайл 1: 13632, вторая строка добавляет 9024 -> 22656, влезает
-        //   MAX_GQA 8, тайл 1: 16256, вторая строка добавляет 10624 -> 26880, нет
-        // Порог четырёх блоков на мультипроцессор — 25344 байта. Поэтому широкий
-        // тайл существует только в варианте на шесть голов GQA; при gqa_ratio 6
-        // этого ровно достаточно, чтобы обойтись одним блоком по головам.
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS, 2>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        // Тайл на три строки укладывает типичный шаг MTP (n_q = 3) в один блок
-        // вместо двух, но просит 31680 байт разделяемой памяти — это три блока
-        // на мультипроцессор вместо четырёх. Размен проверяется замером.
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS, 3>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-    } else if constexpr (D == 128) {
-        // Small Qwen3 models use GQA2/GQA4. Exact-width CTA shapes avoid
-        // reserving score accumulators and registers for six or eight query
-        // heads that do not exist, improving occupancy on latency-bound decode.
-        ggml_cuda_fattn_kvarn_decode_consider<D, 2, 64, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 4, 64, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 2, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 4, 128, 8, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 6, 64, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-        ggml_cuda_fattn_kvarn_decode_consider<D, 8, 64, 4, K_BITS, V_BITS>(
-            best, best_score, nsm, n_kv, n_q_geometry, n_q_heads, n_kv_heads, n_stream);
-    }
+        return false;
+    });
 
     if (!best.use_split || best.n_splits <= 1) {
         best.use_split = false;
@@ -1216,24 +1048,14 @@ ggml_cuda_fattn_kvarn_decode_geometry ggml_cuda_fattn_kvarn_decode_select(
             const int only_gqa = best.gqa_per_block;
             ggml_cuda_fattn_kvarn_decode_geometry tiled = {};
             int64_t tiled_score = INT64_MIN;
-            ggml_cuda_fattn_kvarn_decode_consider<D, 6, 64, 8, K_BITS, V_BITS>(
-                tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
-                only_split, only_nwarps, only_gqa);
-            ggml_cuda_fattn_kvarn_decode_consider<D, 8, 64, 8, K_BITS, V_BITS>(
-                tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
-                only_split, only_nwarps, only_gqa);
-            ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS>(
-                tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
-                only_split, only_nwarps, only_gqa);
-            ggml_cuda_fattn_kvarn_decode_consider<D, 8, 128, 8, K_BITS, V_BITS>(
-                tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
-                only_split, only_nwarps, only_gqa);
-            ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS, 2>(
-                tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
-                only_split, only_nwarps, only_gqa);
-            ggml_cuda_fattn_kvarn_decode_consider<D, 6, 128, 8, K_BITS, V_BITS, 3>(
-                tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
-                only_split, only_nwarps, only_gqa);
+            ggml_cuda_kvarn_visit_split_shapes<D>([&](auto shape) {
+                using shape_t = decltype(shape);
+                ggml_cuda_fattn_kvarn_decode_consider<D, shape_t::gqa, shape_t::split_tokens, shape_t::nwarps,
+                    K_BITS, V_BITS, shape_t::q_tile>(
+                    tiled, tiled_score, nsm, n_kv, n_q, n_q_heads, n_kv_heads, n_stream,
+                    only_split, only_nwarps, only_gqa);
+                return false;
+            });
             if (tiled.use_split) {
                 const int candidates = best.candidate_count + tiled.candidate_count;
                 best = tiled;
@@ -1271,65 +1093,6 @@ static void ggml_cuda_fattn_kvarn_decode_launch_geometry(
             args.n_q_heads, args.n_kv_heads, args.gqa_ratio, args.n_gqa_blocks, args.n_splits);
 }
 
-template<int D, int MAX_GQA, int K_BITS, int V_BITS>
-static void ggml_cuda_fattn_kvarn_decode_launch_gqa(
-        const ggml_cuda_fattn_kvarn_decode_args & args,
-        const dim3 blocks_split) {
-    if constexpr (D == 64) {
-        if (args.split_tokens == 64 && args.nwarps == 4) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 64, 4, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-        if (args.split_tokens == 128 && args.nwarps == 8) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 128, 8, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-        if (args.split_tokens == 128 && args.nwarps == 4) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 128, 4, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-    } else if constexpr (D == 512) {
-        if (args.split_tokens == 64 && args.nwarps == 8) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 64, 8, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-        if (args.split_tokens == 64 && args.nwarps == 16) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 64, 16, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-    } else if constexpr (D == 256) {
-        if (args.split_tokens == 64 && args.nwarps == 8) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 64, 8, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-        // Проверка широкого тайла обязана идти ПЕРЕД общей веткой сплита 128,
-        // иначе та перехватит запуск и тайл никогда не выполнится.
-        if (args.split_tokens == 128 && args.nwarps == 8 && args.q_tile == 3 && MAX_GQA == 6) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 128, 8, K_BITS, V_BITS, 3>(args, blocks_split);
-            return;
-        }
-        if (args.split_tokens == 128 && args.nwarps == 8 && args.q_tile == 2 && MAX_GQA == 6) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 128, 8, K_BITS, V_BITS, 2>(args, blocks_split);
-            return;
-        }
-        if (args.split_tokens == 128 && args.nwarps == 8) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 128, 8, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-    } else if constexpr (D == 128) {
-        if (args.split_tokens == 64 && args.nwarps == 4) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 64, 4, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-        if (args.split_tokens == 128 && args.nwarps == 8) {
-            ggml_cuda_fattn_kvarn_decode_launch_geometry<D, MAX_GQA, 128, 8, K_BITS, V_BITS>(args, blocks_split);
-            return;
-        }
-    }
-    GGML_ABORT("unsupported KVarN decode geometry D=%d split=%d nwarps=%d max_gqa=%d",
-        D, args.split_tokens, args.nwarps, MAX_GQA);
-}
-
 template<int D, int K_BITS, int V_BITS>
 void ggml_cuda_fattn_kvarn_decode_launch(const ggml_cuda_fattn_kvarn_decode_args & args) {
     // Строки запроса делятся на тайлы: один блок ведёт q_tile строк сразу, и
@@ -1342,16 +1105,19 @@ void ggml_cuda_fattn_kvarn_decode_launch(const ggml_cuda_fattn_kvarn_decode_args
         (uint32_t) (args.n_kv_heads * args.n_gqa_blocks * n_q_tiles),
         (uint32_t) args.n_stream);
 
-    if (args.gqa_per_block == 2) {
-        ggml_cuda_fattn_kvarn_decode_launch_gqa<D, 2, K_BITS, V_BITS>(args, blocks_split);
-    } else if (args.gqa_per_block == 4) {
-        ggml_cuda_fattn_kvarn_decode_launch_gqa<D, 4, K_BITS, V_BITS>(args, blocks_split);
-    } else if (args.gqa_per_block == 6) {
-        ggml_cuda_fattn_kvarn_decode_launch_gqa<D, 6, K_BITS, V_BITS>(args, blocks_split);
-    } else if (args.gqa_per_block == 8) {
-        ggml_cuda_fattn_kvarn_decode_launch_gqa<D, 8, K_BITS, V_BITS>(args, blocks_split);
-    } else {
-        GGML_ABORT("unsupported KVarN decode GQA block size %d", args.gqa_per_block);
+    const bool launched = ggml_cuda_kvarn_visit_split_shapes<D>([&](auto shape) {
+        using shape_t = decltype(shape);
+        if (args.gqa_per_block != shape_t::gqa || args.split_tokens != shape_t::split_tokens ||
+                args.nwarps != shape_t::nwarps || q_tile != shape_t::q_tile) {
+            return false;
+        }
+        ggml_cuda_fattn_kvarn_decode_launch_geometry<D, shape_t::gqa, shape_t::split_tokens, shape_t::nwarps,
+            K_BITS, V_BITS, shape_t::q_tile>(args, blocks_split);
+        return true;
+    });
+    if (!launched) {
+        GGML_ABORT("unsupported KVarN decode geometry D=%d split=%d nwarps=%d max_gqa=%d q_tile=%d",
+            D, args.split_tokens, args.nwarps, args.gqa_per_block, q_tile);
     }
     CUDA_CHECK(cudaGetLastError());
 

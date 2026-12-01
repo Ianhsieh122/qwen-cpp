@@ -23,7 +23,11 @@ def main() -> None:
         raise AssertionError("argument parsing must preserve the automatic KV-tail type sentinel")
     registry = arg.split("const std::vector<ggml_type> kv_cache_types = {", 1)[1].split("};", 1)[0]
     registered = set(re.findall(r"GGML_TYPE_[A-Z0-9_]+", registry))
-    non_quantized = {"GGML_TYPE_F32", "GGML_TYPE_F16", "GGML_TYPE_BF16"}
+    # FP8 is scalar floating-point storage, not a block-quantized cache type.
+    traits = (ROOT / "ggml/src/ggml.c").read_text(encoding="utf-8")
+    fp8_traits = traits.split("[GGML_TYPE_F8_E4M3] = {", 1)[1].split("},", 1)[0]
+    assert re.search(r"\.is_quantized\s*=\s*false", fp8_traits)
+    non_quantized = {"GGML_TYPE_F32", "GGML_TYPE_F16", "GGML_TYPE_BF16", "GGML_TYPE_F8_E4M3"}
     quantized = registered - non_quantized
 
     cuda_out_prod = (ROOT / "ggml/src/ggml-cuda/out-prod.cu").read_text(encoding="utf-8")
@@ -146,14 +150,21 @@ def main() -> None:
 
     common_source = (ROOT / "common/common.cpp").read_text(encoding="utf-8")
     fit_callsite = common_source.split(
-        "if (params.fit_params) {", 1
-    )[1].split("llama_model * model = llama_model_load_from_file", 1)[0]
+        "void common_fit_apply(", 1
+    )[1].split("common_init_result::common_init_result", 1)[0]
     if "common_fit_params(" not in fit_callsite:
-        raise AssertionError("common init no longer invokes upstream parameter fitting")
+        raise AssertionError("common fit adapter no longer invokes upstream parameter fitting")
+    init_fit = common_source.split("common_init_result::common_init_result", 1)[1].split(
+        "llama_model * model = llama_model_load_from_file", 1
+    )[0]
+    if "common_fit_apply(params, mparams, cparams);" not in init_fit or \
+            "catch (const common_params_fit_unsafe_extra_exception & e)" not in init_fit:
+        raise AssertionError("common init must invoke the fit adapter and abort unsafe extra-context fitting")
     if "fit_status != COMMON_PARAMS_FIT_STATUS_SUCCESS" in fit_callsite or \
             "failed to fit parameters with exact Bee validation" in fit_callsite:
         raise AssertionError("common init hard-fails an advisory upstream fit conflict")
-    if "fit_status == COMMON_PARAMS_FIT_STATUS_UNSAFE_EXTRA" not in fit_callsite:
+    if "fit_status == COMMON_PARAMS_FIT_STATUS_UNSAFE_EXTRA" not in fit_callsite or \
+            "throw common_params_fit_unsafe_extra_exception(" not in fit_callsite:
         raise AssertionError("unsafe KVarN extra-context measurements do not fail closed")
 
     server_tests = (ROOT / "tests/test-server-prompt-checkpoint.cpp").read_text(encoding="utf-8")
@@ -340,7 +351,7 @@ def main() -> None:
     if "model.split_mode()" in constructor:
         raise AssertionError("standard overlay placement still uses CLI split mode instead of realized body storage")
     standard_order = [
-        constructor.find("ggml_backend_alloc_ctx_tensors_from_buft"),
+        constructor.find('ctxs_bufs.emplace(std::move(ctx), buft, "kv cache")'),
         constructor.find("validate_meta_body(layer, owner_k"),
         constructor.find("finalize_tail_overlay_metadata()"),
         constructor.find('ggml_format_name(layer.k_tail, "cache_k_tail_l%d"'),

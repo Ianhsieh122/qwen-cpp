@@ -31,14 +31,18 @@ struct token_matcher {
     static common_trie build_trie(const std::vector<llama_tokens> & seqs) {
         common_trie t;
         for (const auto & seq : seqs) {
-            t.insert(std::vector<uint32_t>(seq.begin(), seq.end()));
+            std::vector<common_trie::symbol> symbols;
+            for (llama_token token : seq) {
+                symbols.push_back(common_trie::symbol::token(token));
+            }
+            t.insert(symbols);
         }
         return t;
     }
 
     // returns the index into seqs of the longest sequence ending at this token, or -1
     int32_t advance(llama_token token) {
-        state = ac.next(state, (uint32_t) token);
+        state = ac.next(state, common_trie::symbol::token(token));
         const int32_t p = ac.match_pattern(state);
         if (p >= 0) {
             state = 0;
@@ -136,7 +140,8 @@ static void common_reasoning_budget_accept(struct llama_sampler * smpl, llama_to
             // track the end sequence within forced_tokens so it is also reported on DONE
             const int32_t match = ctx->end_matcher.advance(token);
             ctx->force_pos++;
-            if (ctx->force_pos >= ctx->forced_tokens.size()) {
+            // an end tag that is already in the prompt (e.g. "<think></think>") also ends forcing
+            if (match >= 0 || ctx->force_pos >= ctx->forced_tokens.size()) {
                 ctx->state = REASONING_BUDGET_DONE;
                 ctx->end_match = match;
                 COM_TRC("%s", "forced sequence complete, done\n");
@@ -288,7 +293,7 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
     return &ctx->end_matcher.seqs[ctx->end_match];
 }
 
-bool common_reasoning_budget_force_end(struct llama_sampler * smpl) {
+bool common_reasoning_budget_force_end(struct llama_sampler * smpl, bool include_message) {
     if (!smpl) {
         return false;
     }
@@ -298,8 +303,24 @@ bool common_reasoning_budget_force_end(struct llama_sampler * smpl) {
         return false;
     }
 
+    size_t force_pos = 0;
+    if (!include_message) {
+        bool found = false;
+        for (const auto & end : ctx->end_matcher.seqs) {
+            if (!end.empty() && end.size() <= ctx->forced_tokens.size() &&
+                    std::equal(end.rbegin(), end.rend(), ctx->forced_tokens.rbegin())) {
+                force_pos = ctx->forced_tokens.size() - end.size();
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    }
+
     ctx->state = REASONING_BUDGET_FORCING;
-    ctx->force_pos = 0;
+    ctx->force_pos = force_pos;
     ctx->end_matcher.reset();
     return true;
 }
