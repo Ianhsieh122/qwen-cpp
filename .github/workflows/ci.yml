@@ -96,7 +96,11 @@ jobs:
 
       - name: Run CPU & static unit tests
         run: |
-          ctest --test-dir build-cpu -L main --output-on-failure --timeout 180
+          set -o pipefail
+          if ! ctest --test-dir build-cpu -L main --output-on-failure --timeout 180 2>&1 | tee ctest.log; then
+            grep -E "Failed|FAILED|Assertion|error:|The following tests FAILED:" -A 2 ctest.log | head -n 30 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
 
   build-linux-cuda:
     name: Build Linux CUDA 12.9 sm_70;86 (Ubuntu 24.04)

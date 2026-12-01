@@ -2105,7 +2105,7 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 }
 
 void llama_context::set_embeddings_nextn_fp16(bool value) {
-    const bool allow = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN35);
+    const bool allow = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN35 && !cparams.embeddings_nextn_dev);
     cparams.embeddings_nextn_fp16 = allow ? value : false;
 }
 
@@ -2139,6 +2139,9 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
     cparams.embeddings_layer_inp_dev = value;
 
     layer_inp_dev_alloc();
+    if (cparams.embeddings_layer_inp_dev && layer_inp_dev != nullptr) {
+        cparams.embeddings_layer_inp_fp16 = false;
+    }
 }
 
 bool llama_context::supports_embd_row() const {
@@ -2305,7 +2308,11 @@ bool llama_context::set_embeddings_nextn_dev(bool value) {
 
     cparams.embeddings_nextn_dev = value;
 
-    return h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
+    const bool ok = h_nextn_dev_alloc() && cparams.embeddings_nextn_dev == value;
+    if (ok && value) {
+        cparams.embeddings_nextn_fp16 = false;
+    }
+    return ok;
 }
 
 bool llama_context::get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out) {
@@ -2365,7 +2372,7 @@ bool llama_context::supports_state_row() const {
 }
 
 void llama_context::set_embeddings_layer_inp_fp16(bool value) {
-    const bool allow = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN35);
+    const bool allow = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN35 && !cparams.embeddings_layer_inp_dev);
     const bool next_val = allow ? value : false;
     if (cparams.embeddings_layer_inp_fp16 != next_val) {
         cparams.embeddings_layer_inp_fp16 = next_val;

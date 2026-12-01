@@ -1200,6 +1200,8 @@ protected:
                 use_dev_features = llama_supports_embd_row(ctx_dft);
                 if (!use_dev_features) {
                     llama_set_embeddings_layer_inp_dev(ctx_tgt, false);
+                } else {
+                    use_layer_inp_f16 = false;
                 }
             }
             LOG_INF("%s: DFlash target features via %s\n", __func__, use_dev_features ? "device buffer" : "host copies");

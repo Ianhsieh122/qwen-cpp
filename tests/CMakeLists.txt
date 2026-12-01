@@ -428,7 +428,9 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     # llama_build_and_test(test-double-float.cpp) # SLOW
 
-    llama_test(test-llama-archs NAME test-lilicorr-state ARGS --test-lilicorr-state)
+    if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/qwen3.cpp" AND EXISTS "${PROJECT_SOURCE_DIR}/src/models/lilicorr.cpp")
+        llama_test(test-llama-archs NAME test-lilicorr-state ARGS --test-lilicorr-state)
+    endif()
     llama_test(
         test-llama-archs
         NAME test-mtp-ubatch-sync
@@ -457,18 +459,22 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
     set(MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models/")
     file(MAKE_DIRECTORY "${MODEL_DIR}")
-    llama_test(
-        test-llama-archs
-        NAME test-hybrid-iswa-kvarn
-        LABEL main
-        ARGS --test-hybrid-iswa-kvarn -s 12345
-    )
-    llama_test(
-        test-llama-archs
-        NAME test-qsa-exact-tail
-        LABEL main
-        ARGS --test-qsa-exact-tail -s 12345
-    )
+    if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/inkling2.cpp" AND EXISTS "${PROJECT_SOURCE_DIR}/src/models/lfm3.cpp")
+        llama_test(
+            test-llama-archs
+            NAME test-hybrid-iswa-kvarn
+            LABEL main
+            ARGS --test-hybrid-iswa-kvarn -s 12345
+        )
+    endif()
+    if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/qwen4exp.cpp")
+        llama_test(
+            test-llama-archs
+            NAME test-qsa-exact-tail
+            LABEL main
+            ARGS --test-qsa-exact-tail -s 12345
+        )
+    endif()
 
     # Retain the full legacy recurrent architecture sweep alongside the consolidated suite.
     llama_test(
@@ -539,7 +545,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
 
 endif()
 
-if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
+if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS) AND EXISTS "${PROJECT_SOURCE_DIR}/src/models/llama.cpp" AND EXISTS "${PROJECT_SOURCE_DIR}/src/models/gemma3.cpp")
     llama_build(test-fp8.cpp)
     set(FP8_MODEL_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-models-fp8")
     file(MAKE_DIRECTORY "${FP8_MODEL_DIR}")
@@ -569,25 +575,27 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
-# Target model for test-speculative-rejection-sampling
-set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
-file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
-llama_test(
-    test-llama-archs
-    NAME test-generate-speculative-target
-    LABEL main
-    ARGS -a llama -s 999 -o "${SPEC_TARGET_DIR}"
-)
-set_tests_properties(
-    test-generate-speculative-target
-    PROPERTIES FIXTURES_SETUP speculative-model
-)
+if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/llama.cpp")
+    # Target model for test-speculative-rejection-sampling
+    set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
+    file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
+    llama_test(
+        test-llama-archs
+        NAME test-generate-speculative-target
+        LABEL main
+        ARGS -a llama -s 999 -o "${SPEC_TARGET_DIR}"
+    )
+    set_tests_properties(
+        test-generate-speculative-target
+        PROPERTIES FIXTURES_SETUP speculative-model
+    )
 
-# To avoid recreating the model use the fixture exclude any option:
-# -FA "^speculative-model$"
-llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
-    -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
-set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+    # To avoid recreating the model use the fixture exclude any option:
+    # -FA "^speculative-model$"
+    llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
+        -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
+    set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
+endif()
 
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(

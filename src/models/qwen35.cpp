@@ -192,7 +192,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         if (il > 0) {
             inpL = maybe_compress_boundary(inpL, model.dev_layer(il - 1), model.dev_layer(il), il - 1, il);
         }
-        if (il < (int) cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il] && cparams.embeddings_layer_inp_fp16) {
+        if (il < (int) cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il] && cparams.embeddings_layer_inp_fp16 && !cparams.embeddings_layer_inp_dev) {
             ggml_tensor * layer_inp_f16 = ggml_cast(ctx0, inpL, GGML_TYPE_F16);
             cb(layer_inp_f16, "layer_inp_f16", il);
             ggml_build_forward_expand(gf, layer_inp_f16);
@@ -262,7 +262,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "h_nextn", -1);
     ggml_tensor * h_nextn = cur;
-    if (cparams.embeddings_nextn && cparams.embeddings_nextn_fp16) {
+    if (cparams.embeddings_nextn && cparams.embeddings_nextn_fp16 && h_nextn_dev == nullptr) {
         h_nextn = ggml_cast(ctx0, cur, GGML_TYPE_F16);
         ggml_set_output(h_nextn);
         cb(h_nextn, "h_nextn_f16", -1);
