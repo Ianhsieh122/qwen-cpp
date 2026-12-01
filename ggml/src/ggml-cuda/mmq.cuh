@@ -584,7 +584,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
                 const int i = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
                 const int j = j0 + qp_k * 4 + (tid_qp & 2) + (l & 1);
 
-                if (j > j_max) {
+                if (j >= j_sup) {
                     continue;
                 }
                 if (fallback && i > i_max) {

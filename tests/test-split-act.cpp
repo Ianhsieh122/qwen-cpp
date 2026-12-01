@@ -8,7 +8,7 @@
 #include "llama-cpp.h"
 
 #include "../src/llama-arch.h"
-#include "../src/llama-model-saver.h"
+#include "../src/llama-ext.h"
 
 #undef NDEBUG
 #include <cassert>
@@ -16,7 +16,41 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+struct kv_writer {
+    struct gguf_context * gguf_ctx;
+    const llm_arch        arch;
+
+    kv_writer(enum llm_arch arch, struct gguf_context * gguf_ctx) : gguf_ctx(gguf_ctx), arch(arch) {}
+
+    void add_kv(enum llm_kv key, uint32_t     value) { gguf_set_val_u32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, float        value) { gguf_set_val_f32 (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+    void add_kv(enum llm_kv key, const char * value) { gguf_set_val_str (gguf_ctx, llama_arch_kv_name(arch, key).c_str(), value); }
+
+    template <typename T>
+    void add_kv(enum llm_kv key, const std::vector<T> & value) {
+        if (value.empty()) {
+            return;
+        }
+        if (std::is_same<T, uint32_t>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_UINT32, value.data(), value.size());
+        } else if (std::is_same<T, float>::value) {
+            gguf_set_arr_data(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), GGUF_TYPE_FLOAT32, value.data(), value.size());
+        } else {
+            GGML_ABORT("fatal error");
+        }
+    }
+
+    void add_kv(enum llm_kv key, const std::vector<std::string> & value) {
+        std::vector<const char *> tmp(value.size());
+        for (size_t i = 0; i < value.size(); ++i) {
+            tmp[i] = value[i].c_str();
+        }
+        gguf_set_arr_str(gguf_ctx, llama_arch_kv_name(arch, key).c_str(), tmp.data(), tmp.size());
+    }
+};
 
 static bool silent_progress(float /*progress*/, void * /*user_data*/) {
     return true;
@@ -38,7 +72,7 @@ static void init_dummy_tensors(struct ggml_tensor * tensor, void * /*userdata*/)
 
 static gguf_context_ptr make_qwen35_gguf() {
     gguf_context_ptr ret(gguf_init_empty());
-    llama_model_saver ms(LLM_ARCH_QWEN35, ret.get());
+    kv_writer ms(LLM_ARCH_QWEN35, ret.get());
 
     const uint32_t n_vocab     = 128;
     const uint32_t n_ctx       = 128;
@@ -49,7 +83,7 @@ static gguf_context_ptr make_qwen35_gguf() {
     const uint32_t n_ff        = 384;
     const uint32_t n_layer     = 2;
 
-    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llm_arch_name(LLM_ARCH_QWEN35));
+    ms.add_kv(LLM_KV_GENERAL_ARCHITECTURE,          llama_arch_name(LLM_ARCH_QWEN35));
     ms.add_kv(LLM_KV_VOCAB_SIZE,                    n_vocab);
     ms.add_kv(LLM_KV_CONTEXT_LENGTH,                n_ctx);
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,              n_embd);
