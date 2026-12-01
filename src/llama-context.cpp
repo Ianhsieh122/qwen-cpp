@@ -1428,10 +1428,11 @@ void llama_context::sched_reserve() {
     // node topology and worst-case n_kv (attn_inp_kq_mask) size_max intact across all
     // pipelined prompt ubatches while retaining the Step-1 buffer capacity for n_outputs_pp.
     {
-        const uint32_t n_outputs_pp_final =
-            (cparams.embeddings && (cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN || cparams.pooling_type == LLAMA_POOLING_TYPE_RANK))
-            ? n_outputs_pp
-            : std::min(n_outputs_pp, n_seqs);
+        const bool use_pp_final_n_seqs = !sampling.samplers.empty() &&
+            !(cparams.embeddings && (cparams.pooling_type == LLAMA_POOLING_TYPE_MEAN || cparams.pooling_type == LLAMA_POOLING_TYPE_RANK));
+        const uint32_t n_outputs_pp_final = use_pp_final_n_seqs
+            ? std::min(n_outputs_pp, n_seqs)
+            : n_outputs_pp;
 
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results

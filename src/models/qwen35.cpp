@@ -249,11 +249,6 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     }
     cur = inpL;
 
-    const bool gather_before_norm = !cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && inp_out_ids != nullptr;
-    if (gather_before_norm) {
-        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
-    }
-
     if (n_layer > 0) {
         cur = maybe_compress_boundary(cur, model.dev_layer(n_layer - 1), model.dev_output(), n_layer - 1, -1);
     }
