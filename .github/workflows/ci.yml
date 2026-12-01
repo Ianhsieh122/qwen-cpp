@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - 'phase*'
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
