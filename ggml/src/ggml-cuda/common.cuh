@@ -1515,6 +1515,26 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+struct ggml_cuda_graph_key {
+    const void * first_node_ptr = nullptr;
+    uint64_t     signature      = 0;
+
+    bool operator==(const ggml_cuda_graph_key & other) const {
+        return first_node_ptr == other.first_node_ptr && signature == other.signature;
+    }
+    bool operator!=(const ggml_cuda_graph_key & other) const {
+        return !(*this == other);
+    }
+};
+
+struct ggml_cuda_graph_key_hash {
+    size_t operator()(const ggml_cuda_graph_key & k) const noexcept {
+        uint64_t h = (uint64_t)(uintptr_t) k.first_node_ptr;
+        h ^= k.signature + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return (size_t) h;
+    }
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1541,15 +1561,21 @@ struct ggml_backend_cuda_context {
     int curr_stream_no = 0;
 
 #ifdef USE_CUDA_GRAPH
-    // Map from first_node_ptr to cuda_graph - allows multiple graphs per context
-    // when the computation is split across CPU/GPU (e.g., with --n-cpu-moe)
-    std::unordered_map<const void *, std::unique_ptr<ggml_cuda_graph>> cuda_graphs;
+    // Map from (first_node_ptr, shape signature) to cuda_graph - allows multiple graphs per context
+    // across CPU/GPU splits and across varying token counts (e.g. MTP T=1..4, DFlash2 T=1..8).
+    std::unordered_map<ggml_cuda_graph_key, std::unique_ptr<ggml_cuda_graph>, ggml_cuda_graph_key_hash> cuda_graphs;
 
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 
+    // Memoized shape signature for the current cgraph (keyed by pointer + non-zero uid)
+    const ggml_cgraph * cached_sig_graph = nullptr;
+    uint64_t            cached_sig_uid   = 0;
+    uint64_t            cached_sig_val   = 0;
+
     // defined in ggml-cuda.cu, which includes graph.cuh
-    ggml_cuda_graph * cuda_graph(const void * first_node_ptr, int64_t time_now = ggml_time_us());
+    ggml_cuda_graph * cuda_graph(const ggml_cuda_graph_key & key, int64_t time_now = ggml_time_us());
+    void clear_cuda_graphs();
 
     // Check if any CUDA graph is enabled for this context (used by kernels that need to know
     // if graphs are in use without having access to the specific graph key)
@@ -1569,6 +1595,24 @@ struct ggml_backend_cuda_context {
     };
     cublas_src1_f16_cache_entry cublas_src1_f16_cache[GGML_CUDA_MAX_STREAMS];
     bool is_capturing = false;
+
+    // Per-stream cache for contiguous F32 -> Q8_1 src1 quantizations reused across sibling
+    // MMVQ projections (e.g. Qwen3.5/3.8 GDN wqkv_z + ssm_beta_alpha_cat, legacy wq/wk/wv).
+    struct mmvq_q8_1_cache_entry {
+        const void * src_ptr       = nullptr;
+        int64_t      ne10          = 0;
+        int64_t      ne11          = 0;
+        int64_t      ne12          = 0;
+        int64_t      ne13          = 0;
+        int64_t      s11           = 0;
+        int64_t      s12           = 0;
+        int64_t      s13           = 0;
+        size_t       src_nbytes    = 0;
+        ggml_type    src_type      = GGML_TYPE_COUNT;
+        void *       dev_buf       = nullptr;
+        size_t       dev_buf_bytes = 0;
+    };
+    mmvq_q8_1_cache_entry mmvq_q8_1_cache[GGML_CUDA_MAX_STREAMS];
 
     void invalidate_cublas_src1_f16_cache() {
         for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
@@ -1591,6 +1635,32 @@ struct ggml_backend_cuda_context {
                 if (d_beg < s_end && s_beg < d_end) {
                     e.src_ptr   = nullptr;
                     e.nelements = 0;
+                }
+            }
+        }
+    }
+
+    void invalidate_mmvq_q8_1_cache() {
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            mmvq_q8_1_cache[s].src_ptr    = nullptr;
+            mmvq_q8_1_cache[s].src_nbytes = 0;
+        }
+    }
+
+    void invalidate_mmvq_q8_1_cache_if_overlap(const void * dst_ptr, size_t dst_bytes) {
+        if (dst_ptr == nullptr || dst_bytes == 0) {
+            return;
+        }
+        const uintptr_t d_beg = (uintptr_t) dst_ptr;
+        const uintptr_t d_end = d_beg + dst_bytes;
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            auto & e = mmvq_q8_1_cache[s];
+            if (e.src_ptr != nullptr) {
+                const uintptr_t s_beg = (uintptr_t) e.src_ptr;
+                const uintptr_t s_end = s_beg + e.src_nbytes;
+                if (d_beg < s_end && s_beg < d_end) {
+                    e.src_ptr    = nullptr;
+                    e.src_nbytes = 0;
                 }
             }
         }

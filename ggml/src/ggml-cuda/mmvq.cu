@@ -907,6 +907,51 @@ static __device__ __forceinline__ void vec_dot_q6_K_q8_1_multi_vdr1(
 }
 
 template <int ncols_dst>
+static __device__ __forceinline__ void vec_dot_q6_K_q8_1_multi_vdr2(
+        const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
+        const int & kbx, const int & iqs, const uint32_t stride_col_y, float * __restrict__ dots) {
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    // iqs is strided by vdr == 2, so iqs and iqs + 1 share bq8_offset, scale_offset, and vh_shift.
+    const int bq8_offset   = 2 * QR6_K * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/4);
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift     = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+    const int vh_idx       = (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4);
+    const int i8           = iqs % QI8_1;
+
+    const int vl0 = get_int_b2(bq6_K->ql, iqs + 0);
+    const int vl1 = get_int_b2(bq6_K->ql, iqs + 1);
+    const int vh0 = get_int_b2(bq6_K->qh, vh_idx + 0) >> vh_shift;
+    const int vh1 = get_int_b2(bq6_K->qh, vh_idx + 1) >> vh_shift;
+
+    const int v0_0 = __vsub4((((vl0 >> 0) & 0x0F0F0F0F) | (((vh0 >> 0) << 4) & 0x30303030)), 0x20202020);
+    const int v0_1 = __vsub4((((vl1 >> 0) & 0x0F0F0F0F) | (((vh1 >> 0) << 4) & 0x30303030)), 0x20202020);
+    const int v1_0 = __vsub4((((vl0 >> 4) & 0x0F0F0F0F) | (((vh0 >> 4) << 4) & 0x30303030)), 0x20202020);
+    const int v1_1 = __vsub4((((vl1 >> 4) & 0x0F0F0F0F) | (((vh1 >> 4) << 4) & 0x30303030)), 0x20202020);
+
+    const float d     = bq6_K->d;
+    const float d_sc0 = d * (float) bq6_K->scales[scale_offset + 0];
+    const float d_sc1 = d * (float) bq6_K->scales[scale_offset + 4];
+
+#pragma unroll
+    for (int c = 0; c < ncols_dst; ++c) {
+        const block_q8_1 * bq8_c = bq8_1 + c * stride_col_y + bq8_offset;
+        const int u0_0 = get_int_b4(bq8_c[0].qs, i8 + 0);
+        const int u0_1 = get_int_b4(bq8_c[0].qs, i8 + 1);
+        const int u1_0 = get_int_b4(bq8_c[2].qs, i8 + 0);
+        const int u1_1 = get_int_b4(bq8_c[2].qs, i8 + 1);
+        const float d0 = __low2float(bq8_c[0].ds);
+        const float d1 = __low2float(bq8_c[2].ds);
+
+        int dot0 = ggml_cuda_dp4a(v0_0, u0_0, 0);
+        dot0     = ggml_cuda_dp4a(v0_1, u0_1, dot0);
+        int dot1 = ggml_cuda_dp4a(v1_0, u1_0, 0);
+        dot1     = ggml_cuda_dp4a(v1_1, u1_1, dot1);
+        dots[c] = (d_sc0 * d0) * (float) dot0 + (d_sc1 * d1) * (float) dot1;
+    }
+}
+
+template <int ncols_dst>
 static __device__ __forceinline__ void vec_dot_q5_K_q8_1_multi_vdr2(
         const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1,
         const int & kbx, const int & iqs, const uint32_t stride_col_y, float * __restrict__ dots) {
@@ -1237,6 +1282,22 @@ static __global__ void mul_mat_vec_q(
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         vec_dot_q4_K_q8_1_multi_vdr2<ncols_dst>(vgate, &ygate[kby], kbx_i, kqs, stride_col_y, dots);
+#pragma unroll
+                        for (int j = 0; j < ncols_dst; ++j) tmp_gate[j][i] += dots[j];
+                    }
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_Q6_K && vdr == 2 && ncols_dst > 1 && ncols_dst <= MMVQ_MAX_BATCH_SIZE) {
+#pragma unroll
+            for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const int kbx_i = kbx_row_offsets[i] + kbx;
+                float dots[ncols_dst];
+                vec_dot_q6_K_q8_1_multi_vdr2<ncols_dst>(vx, &y[kby], kbx_i, kqs, stride_col_y, dots);
+#pragma unroll
+                for (int j = 0; j < ncols_dst; ++j) tmp[j][i] += dots[j];
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        vec_dot_q6_K_q8_1_multi_vdr2<ncols_dst>(vgate, &ygate[kby], kbx_i, kqs, stride_col_y, dots);
 #pragma unroll
                         for (int j = 0; j < ncols_dst; ++j) tmp_gate[j][i] += dots[j];
                     }
@@ -2134,6 +2195,7 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->x_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->x_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->x_bias->ne[1] == src0->ne[2]);
+            GGML_ASSERT(ids || dst->ne[1] == 1 || (fusion->x_bias->ne[1] == dst->ne[1] && fusion->x_bias->nb[1] == dst->nb[1]));
             fusion_local.x_bias = fusion->x_bias->data;
         }
         if (fusion->gate) {
@@ -2144,6 +2206,7 @@ void ggml_cuda_mul_mat_vec_q(
             GGML_ASSERT(fusion->gate_bias->type == GGML_TYPE_F32);
             GGML_ASSERT(fusion->gate_bias->ne[0] == dst->ne[0]);
             GGML_ASSERT(!ids || fusion->gate_bias->ne[1] == src0->ne[2]);
+            GGML_ASSERT(ids || dst->ne[1] == 1 || (fusion->gate_bias->ne[1] == dst->ne[1] && fusion->gate_bias->nb[1] == dst->nb[1]));
             fusion_local.gate_bias = fusion->gate_bias->data;
         }
         if (fusion->x_scale) {
@@ -2176,27 +2239,87 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
     const bool paired_input = fusion && fusion->gate_input_scale;
     const size_t input_bytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), input_bytes*(paired_input ? 2 : 1));
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+    void * src1_q8_1_ptr = nullptr;
     {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        if (paired_input) {
-            GGML_ASSERT(!ids && input_scale && fusion->gate && !fusion->shared_up);
-            GGML_ASSERT(ne11 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1));
-            GGML_ASSERT(input_scale->type == GGML_TYPE_F32 && ggml_nelements(input_scale) == ne10);
-            GGML_ASSERT(fusion->gate_input_scale->type == GGML_TYPE_F32 && ggml_nelements(fusion->gate_input_scale) == ne10);
-            quantize_row_q8_1_pair_cuda((const float *) src1->data, (const float *) input_scale->data,
-                                      (const float *) fusion->gate_input_scale->data, src1_q8_1.get(),
-                                      ne10, ne10_padded, stream);
-            fusion_local.gate_input = src1_q8_1.get() + input_bytes;
-        } else if (input_scale) {
-            GGML_ASSERT(!ids && input_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(input_scale));
-            GGML_ASSERT(ggml_nelements(input_scale) == ne10);
-            quantize_row_q8_1_scaled_cuda((const float *) src1->data, (const float *) input_scale->data, src1_q8_1.get(), src0->type,
-                                        ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-        } else {
-            quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+
+        static const bool q8_1_cache_enabled = []() {
+            const char * env = std::getenv("GGML_CUDA_MMVQ_CACHE_Q8_1");
+            return env == nullptr || std::strcmp(env, "0") != 0;
+        }();
+        constexpr size_t MAX_Q8_1_CACHE_BYTES = 16 * 1024 * 1024;
+        constexpr size_t MIN_Q8_1_CACHE_BYTES = 1024 * 1024;
+
+        const bool cache_ok = q8_1_cache_enabled && !ggml_cuda_pool_debug_enabled() &&
+                              !paired_input && !input_scale &&
+                              src1->type == GGML_TYPE_F32 &&
+                              ggml_is_contiguously_allocated(src1) &&
+                              input_bytes > 0 && input_bytes <= MAX_Q8_1_CACHE_BYTES;
+
+        if (cache_ok) {
+            auto & e = ctx.mmvq_q8_1_cache[ctx.curr_stream_no];
+            if (e.src_ptr == src1->data && e.dev_buf != nullptr && e.dev_buf_bytes >= input_bytes &&
+                e.ne10 == ne10 && e.ne11 == ne11 && e.ne12 == ne12 && e.ne13 == ne13 &&
+                e.s11 == s11 && e.s12 == s12 && e.s13 == s13 && e.src_type == src1->type) {
+                src1_q8_1_ptr = e.dev_buf;
+            } else {
+                if (e.dev_buf_bytes < input_bytes && !ctx.is_capturing) {
+                    const size_t alloc_bytes = std::max(input_bytes, MIN_Q8_1_CACHE_BYTES);
+                    if (e.dev_buf != nullptr) {
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        CUDA_CHECK(cudaFree(e.dev_buf));
+                        e.dev_buf       = nullptr;
+                        e.dev_buf_bytes = 0;
+#ifdef USE_CUDA_GRAPH
+                        ctx.clear_cuda_graphs();
+#endif
+                    }
+                    if (cudaMalloc(&e.dev_buf, alloc_bytes) == cudaSuccess) {
+                        e.dev_buf_bytes = alloc_bytes;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (e.dev_buf != nullptr && e.dev_buf_bytes >= input_bytes) {
+                    quantize_row_q8_1_cuda(src1->data, src1->type, e.dev_buf, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+                    e.src_ptr    = src1->data;
+                    e.ne10       = ne10;
+                    e.ne11       = ne11;
+                    e.ne12       = ne12;
+                    e.ne13       = ne13;
+                    e.s11        = s11;
+                    e.s12        = s12;
+                    e.s13        = s13;
+                    e.src_nbytes = ggml_nbytes(src1);
+                    e.src_type   = src1->type;
+                    src1_q8_1_ptr = e.dev_buf;
+                }
+            }
+        }
+
+        if (src1_q8_1_ptr == nullptr) {
+            src1_q8_1.alloc(input_bytes * (paired_input ? 2 : 1));
+            src1_q8_1_ptr = src1_q8_1.get();
+            if (paired_input) {
+                GGML_ASSERT(!ids && input_scale && fusion->gate && !fusion->shared_up);
+                GGML_ASSERT(ne11 == 1 && ne12 == 1 && ne13 == 1 && ggml_is_contiguous(src1));
+                GGML_ASSERT(input_scale->type == GGML_TYPE_F32 && ggml_nelements(input_scale) == ne10);
+                GGML_ASSERT(fusion->gate_input_scale->type == GGML_TYPE_F32 && ggml_nelements(fusion->gate_input_scale) == ne10);
+                quantize_row_q8_1_pair_cuda((const float *) src1->data, (const float *) input_scale->data,
+                                          (const float *) fusion->gate_input_scale->data, src1_q8_1.get(),
+                                          ne10, ne10_padded, stream);
+                fusion_local.gate_input = src1_q8_1.get() + input_bytes;
+            } else if (input_scale) {
+                GGML_ASSERT(!ids && input_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(input_scale));
+                GGML_ASSERT(ggml_nelements(input_scale) == ne10);
+                quantize_row_q8_1_scaled_cuda((const float *) src1->data, (const float *) input_scale->data, src1_q8_1.get(), src0->type,
+                                            ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            } else {
+                quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+            }
         }
     }
 
@@ -2223,7 +2346,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, src1_q8_1_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
