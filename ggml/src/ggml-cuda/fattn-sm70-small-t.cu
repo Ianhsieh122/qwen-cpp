@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FLASH_ATTN_AVAILABLE)
 
@@ -30,8 +31,7 @@ constexpr size_t SmemBytes =
                   + Bc * Stride          // k_s:  33,792 B
                   + Bc * Stride          // v_s:  33,792 B
                   + Br * PStride)        // p_s:   4,608 B
-    + sizeof(float) * Warps * 32         // red_s: 1,024 B
-    + sizeof(int);                       // tile_active: 4 B  -> total 90,116 B <= 98,304 B (96 KB Volta opt-in)
+    + sizeof(float) * Warps * 32;        // red_s: 1,024 B  -> total 90,112 B <= 98,304 B (96 KB Volta opt-in)
 
 static_assert(SmemBytes <= 96 * 1024, "SM70 small-T shared memory exceeds Volta 96 KB opt-in limit");
 
@@ -243,7 +243,6 @@ static __global__ void flash_attn_sm70_small_t_kernel(
     half  * v_s    = k_s + Bc * Stride;
     half  * p_s    = v_s + Bc * Stride;
     float * red_s  = reinterpret_cast<float *>(p_s + Br * PStride);
-    int   * active_flag = reinterpret_cast<int *>(red_s + Warps * 32);
 
     const int q_tile      = blockIdx.x;
     const int split       = blockIdx.y;
@@ -321,29 +320,21 @@ static __global__ void flash_attn_sm70_small_t_kernel(
     float l_lo = 0.0f;
     float l_hi = 0.0f;
 
-    auto check_tile_active = [&](int kb_tile) -> bool {
+    // Non-barrier cooperative probe across all 256 threads (4 token streams x 64 keys).
+    // Only an all -inf tile is skippable; finite biases (including 0) and interior holes remain active.
+    auto tile_mask_hit = [&](int kb_tile) -> int {
         if (!mask_seq) {
-            return true;
+            return 1;
         }
-        const int k0 = kb_tile * Bc;
-        int any_finite = 0;
-        if (warp == 0) {
-            for (int t = tok_min; t <= tok_max; ++t) {
-                const half * mrow = mask_seq + int64_t(t) * mask_s31;
-                const int k_a = k0 + lane;
-                const int k_b = k0 + lane + 32;
-                if ((k_a < ne11 && __half2float(mrow[k_a]) > -INFINITY) ||
-                    (k_b < ne11 && __half2float(mrow[k_b]) > -INFINITY)) {
-                    any_finite = 1;
-                }
-            }
-            any_finite = __any_sync(FullMask, any_finite);
-            if (lane == 0) {
-                *active_flag = any_finite;
-            }
+        const int kk = kb_tile * Bc + (tid & 63);
+        if (kk >= ne11) {
+            return 0;
         }
-        __syncthreads();
-        return (*active_flag) != 0;
+        int hit = 0;
+        for (int t = tok_min + (tid >> 6); t <= tok_max && !hit; t += 4) {
+            hit = (__half2float(mask_seq[int64_t(t) * mask_s31 + kk]) > -CUDART_INF_F) ? 1 : 0;
+        }
+        return hit;
     };
 
     kv_stage_reg<type_K> k_reg[ChunksPerThread];
@@ -374,10 +365,12 @@ static __global__ void flash_attn_sm70_small_t_kernel(
         }
     };
 
-    // Find first active tile in [tile_begin, tile_end).
+    // Find first active tile in [tile_begin, tile_end) using race-free __syncthreads_or.
     int kb_cur = tile_begin;
-    while (kb_cur < tile_end && !check_tile_active(kb_cur)) {
-        ++kb_cur;
+    if (mask_seq) {
+        while (kb_cur < tile_end && __syncthreads_or(tile_mask_hit(kb_cur)) == 0) {
+            ++kb_cur;
+        }
     }
 
     if (kb_cur < tile_end) {
@@ -396,15 +389,18 @@ static __global__ void flash_attn_sm70_small_t_kernel(
             *reinterpret_cast<int4 *>(&v_s[key_l * Stride + d]) = decode_kv_chunk_reg<type_V>(v_reg[i], lane);
         }
 
-        // Find next active tile and overlap its HBM loads with current tile compute.
+        // Fold next-tile mask probe directly into barrier (1) (zero extra barriers in common case).
         int kb_next = kb_cur + 1;
-        while (kb_next < tile_end && !check_tile_active(kb_next)) {
+        int hit = (kb_next < tile_end) ? tile_mask_hit(kb_next) : 0;
+        int any = __syncthreads_or(hit); // (1) K/V tile visible in shared memory + next tile active check
+        while (!any && kb_next < tile_end) {
             ++kb_next;
+            hit = (kb_next < tile_end) ? tile_mask_hit(kb_next) : 0;
+            any = __syncthreads_or(hit);
         }
         if (kb_next < tile_end) {
             load_tile_to_regs(kb_next);
         }
-        __syncthreads(); // (1) K/V tile visible in shared memory
 
         // ---- QK^T: warp w computes only its own 8 keys [k0 + w*8, k0 + w*8 + 8) ----
         const int sub_k0 = k0 + warp * 8;
@@ -673,12 +669,11 @@ static void launch_sm70_small_t_case(ggml_backend_cuda_context & ctx, ggml_tenso
         ? flash_attn_sm70_small_t_kernel<type_K, type_V, true>
         : flash_attn_sm70_small_t_kernel<type_K, type_V, false>;
 
-    static bool smem_configured[GGML_CUDA_MAX_DEVICES][2] = {};
+    static std::once_flag smem_once[GGML_CUDA_MAX_DEVICES][2];
     const int cfg_idx = use_softcap ? 1 : 0;
-    if (!smem_configured[device][cfg_idx]) {
+    std::call_once(smem_once[device][cfg_idx], [&]() {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmemBytes)));
-        smem_configured[device][cfg_idx] = true;
-    }
+    });
 
     const dim3 blocks_num(ntiles_q, splits, ne12 * ne03);
     const dim3 block_dim(Threads, 1, 1);
@@ -813,7 +808,8 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     if (ggml_get_op_params_i32(dst, 4) != 0) { // sparse n_kv_max
         return false;
     }
-    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(half))) {
+    if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(half) ||
+                 mask->nb[1] % sizeof(half) != 0 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
         return false;
     }
     if (dst->src[4] != nullptr && dst->src[4]->type != GGML_TYPE_F32) {

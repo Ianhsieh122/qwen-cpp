@@ -134,27 +134,23 @@ gated_delta_net_volta_chunked_kernel(
             smem_V[c_v][t_v] = v_base[(t0 + t_v) * sv2 + (col0 + c_v)];
         }
 
+        // Warp-cooperative bit-identical prefix sum of log-gates G_t = sum_{r=0}^t g_r
+        // (eliminates 2 barriers vs tid==0 scan; every warp holds G[0..15] in lanes 0..15).
+        const bool  gl    = lane < BT;
+        const float g_raw = gl ? g[gb_base + (t0 + lane) * sb2] : 0.0f;
         if (tid < BT) {
-            const int64_t gb_off = gb_base + (t0 + tid) * sb2;
-            smem_beta[tid] = beta[gb_off];
-            smem_g_cs[tid] = g[gb_off];
+            smem_beta[tid] = beta[gb_base + (t0 + tid) * sb2];
         }
-        __syncthreads();
-
-        // Prefix sum of log-gates G_t = sum_{r=0}^t g_r (16 elements in 1 thread, ~16 cycles)
-        if (tid == 0) {
-            float acc = 0.0f;
+        float G = 0.0f;
 #pragma unroll
-            for (int t = 0; t < BT; ++t) {
-                acc += smem_g_cs[t];
-                smem_g_cs[t] = acc;
-            }
+        for (int r = 0; r < BT; ++r) {
+            const float gv = __shfl_sync(0xffffffffu, g_raw, r);
+            G += (r <= lane) ? gv : 0.0f;
         }
-        __syncthreads();
-
-        if (tid < BT) {
-            smem_exp_g[tid] = expf(smem_g_cs[tid]);
-            smem_decay[tid] = expf(smem_g_cs[BT - 1] - smem_g_cs[tid]);
+        const float G15 = __shfl_sync(0xffffffffu, G, BT - 1);
+        if (warp == 0 && gl) {
+            smem_exp_g[lane] = expf(G);
+            smem_decay[lane] = expf(G15 - G);
         }
         __syncthreads();
 
@@ -183,28 +179,26 @@ gated_delta_net_volta_chunked_kernel(
         }
         __syncthreads();
 
-        // Reduce gram across 4 warps and materialize L (rows 0..15) and A (rows 16..31)
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int idx = r * 128 + tid;
-            const int i   = idx >> 4; // 0..31
-            const int j   = idx & 15; // 0..15
-            const float val = smem_part[0][i][j] + smem_part[1][i][j] +
-                              smem_part[2][i][j] + smem_part[3][i][j];
-            if (i < BT) {
-                if (j < i) {
-                    smem_L[i][j] = smem_beta[i] * expf(smem_g_cs[i] - smem_g_cs[j]) * val;
-                } else {
-                    smem_L[i][j] = (j == i) ? 1.0f : 0.0f;
-                }
-            } else {
-                const int ti = i - BT;
-                if (j <= ti) {
-                    smem_A[ti][j] = expf(smem_g_cs[ti] - smem_g_cs[j]) * val;
-                } else {
-                    smem_A[ti][j] = 0.0f;
-                }
-            }
+        // Reduce gram across 4 warps and materialize L (rows 0..15) and A (rows 16..31).
+        // Each thread handles (q, j) for L[q], L[q+8], A[q], A[q+8], halving expf calls (256 -> 128).
+        {
+            const int   q   = tid >> 4; // 0..7
+            const int   j   = tid & 15; // 0..15
+            const float Gq  = __shfl_sync(0xffffffffu, G, q);
+            const float Gq8 = __shfl_sync(0xffffffffu, G, q + 8);
+            const float Gj  = __shfl_sync(0xffffffffu, G, j);
+            const float e0  = (j <= q)     ? expf(Gq  - Gj) : 0.0f;
+            const float e1  = (j <= q + 8) ? expf(Gq8 - Gj) : 0.0f;
+
+            const float v0 = smem_part[0][q][j]      + smem_part[1][q][j]      + smem_part[2][q][j]      + smem_part[3][q][j];
+            const float v1 = smem_part[0][q + 8][j]  + smem_part[1][q + 8][j]  + smem_part[2][q + 8][j]  + smem_part[3][q + 8][j];
+            const float v2 = smem_part[0][q + 16][j] + smem_part[1][q + 16][j] + smem_part[2][q + 16][j] + smem_part[3][q + 16][j];
+            const float v3 = smem_part[0][q + 24][j] + smem_part[1][q + 24][j] + smem_part[2][q + 24][j] + smem_part[3][q + 24][j];
+
+            smem_L[q][j]     = (j < q)     ? (smem_beta[q]     * e0 * v0) : ((j == q)     ? 1.0f : 0.0f);
+            smem_L[q + 8][j] = (j < q + 8) ? (smem_beta[q + 8] * e1 * v1) : ((j == q + 8) ? 1.0f : 0.0f);
+            smem_A[q][j]     = (j <= q)     ? (e0 * v2) : 0.0f;
+            smem_A[q + 8][j] = (j <= q + 8) ? (e1 * v3) : 0.0f;
         }
         __syncthreads();
 
@@ -275,34 +269,48 @@ gated_delta_net_volta_chunked_kernel(
         // ------------------------------------------------------------------
         // Step 4: Forward substitution L @ Delta = R, output O, pack Delta_decay
         // ------------------------------------------------------------------
-        // Step 4a: 4-warp parallel forward substitution across SM sub-partitions
-        if (lane < 8) {
-            const int c = warp * 8 + lane; // 0..31 split across 4 warps
-            float d[BT];
-#pragma unroll
-            for (int t = 0; t < BT; ++t) {
-                d[t] = smem_Delta_f32[c][t];
-            }
+        // Step 4a: 4 threads/column intra-warp shuffle solve (all 128 threads active, bit-identical order)
+        // Packs smem_Delta_h before barrier, eliminating the barrier between Step 4b and Step 5.
+        {
+            const int q = lane & 3;               // segment 0..3 of t = 0..15
+            const int c = warp * 8 + (lane >> 2); // 0..31 across 4 warps
+            float d0 = smem_Delta_f32[c][4 * q + 0];
+            float d1 = smem_Delta_f32[c][4 * q + 1];
+            float d2 = smem_Delta_f32[c][4 * q + 2];
+            float d3 = smem_Delta_f32[c][4 * q + 3];
 
-            // Unit lower-triangular solve in FP32
 #pragma unroll
-            for (int t = 1; t < BT; ++t) {
-                float sum = d[t];
-#pragma unroll
-                for (int j = 0; j < t; ++j) {
-                    sum -= smem_L[t][j] * d[j];
+            for (int s = 0; s < 4; ++s) {
+                if (q == s) {
+                    d1 -= smem_L[4 * s + 1][4 * s + 0] * d0;
+                    d2 -= smem_L[4 * s + 2][4 * s + 0] * d0 + smem_L[4 * s + 2][4 * s + 1] * d1;
+                    d3 -= smem_L[4 * s + 3][4 * s + 0] * d0 + smem_L[4 * s + 3][4 * s + 1] * d1 + smem_L[4 * s + 3][4 * s + 2] * d2;
                 }
-                d[t] = sum;
+                const int src_lane = (lane & ~3) + s;
+                const float dv0 = __shfl_sync(0xffffffffu, d0, src_lane);
+                const float dv1 = __shfl_sync(0xffffffffu, d1, src_lane);
+                const float dv2 = __shfl_sync(0xffffffffu, d2, src_lane);
+                const float dv3 = __shfl_sync(0xffffffffu, d3, src_lane);
+                if (q > s) {
+                    d0 -= smem_L[4 * q + 0][4 * s + 0] * dv0 + smem_L[4 * q + 0][4 * s + 1] * dv1 + smem_L[4 * q + 0][4 * s + 2] * dv2 + smem_L[4 * q + 0][4 * s + 3] * dv3;
+                    d1 -= smem_L[4 * q + 1][4 * s + 0] * dv0 + smem_L[4 * q + 1][4 * s + 1] * dv1 + smem_L[4 * q + 1][4 * s + 2] * dv2 + smem_L[4 * q + 1][4 * s + 3] * dv3;
+                    d2 -= smem_L[4 * q + 2][4 * s + 0] * dv0 + smem_L[4 * q + 2][4 * s + 1] * dv1 + smem_L[4 * q + 2][4 * s + 2] * dv2 + smem_L[4 * q + 2][4 * s + 3] * dv3;
+                    d3 -= smem_L[4 * q + 3][4 * s + 0] * dv0 + smem_L[4 * q + 3][4 * s + 1] * dv1 + smem_L[4 * q + 3][4 * s + 2] * dv2 + smem_L[4 * q + 3][4 * s + 3] * dv3;
+                }
             }
 
-#pragma unroll
-            for (int t = 0; t < BT; ++t) {
-                smem_Delta_f32[c][t] = d[t];
-            }
+            smem_Delta_f32[c][4 * q + 0] = d0;
+            smem_Delta_f32[c][4 * q + 1] = d1;
+            smem_Delta_f32[c][4 * q + 2] = d2;
+            smem_Delta_f32[c][4 * q + 3] = d3;
+            smem_Delta_h[c][4 * q + 0]   = __float2half(d0 * smem_decay[4 * q + 0]);
+            smem_Delta_h[c][4 * q + 1]   = __float2half(d1 * smem_decay[4 * q + 1]);
+            smem_Delta_h[c][4 * q + 2]   = __float2half(d2 * smem_decay[4 * q + 2]);
+            smem_Delta_h[c][4 * q + 3]   = __float2half(d3 * smem_decay[4 * q + 3]);
         }
         __syncthreads();
 
-        // Step 4b: all 4 warps active, 100% coalesced output stores & Delta_h pack
+        // Step 4b: all 4 warps active, 100% coalesced output stores (no barrier needed before Step 5)
         {
             const int c = lane; // 0..31
 #pragma unroll
@@ -313,10 +321,8 @@ gated_delta_net_volta_chunked_kernel(
                     o_t += smem_A[t][j] * smem_Delta_f32[c][j];
                 }
                 attn_data[(t0 + t) * S_v * H + (col0 + c)] = o_t * scale;
-                smem_Delta_h[c][t] = __float2half(smem_Delta_f32[c][t] * smem_decay[t]);
             }
         }
-        __syncthreads();
 
         // ------------------------------------------------------------------
         // Step 5: State update M_blk = exp(G_15) * M_blk + Delta_decay @ K_c
