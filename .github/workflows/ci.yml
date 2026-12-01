@@ -87,7 +87,11 @@ jobs:
             -DLLAMA_BUILD_SERVER=OFF \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_APP=OFF
-          cmake --build build-cpu --parallel
+          set -o pipefail
+          if ! cmake --build build-cpu --parallel 2>&1 | tee build-cpu.log; then
+            grep -E "error:|FAILED:|undefined reference|multiple definition" build-cpu.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
           ccache --show-stats
 
       - name: Run CPU & static unit tests
@@ -162,8 +166,12 @@ jobs:
             -DLLAMA_BUILD_TESTS=ON \
             -DLLAMA_BUILD_EXAMPLES=OFF
           # Cap concurrency to 3 on 4-vCPU/16GB runners to avoid cicc RAM/swap thrashing on KVarN templates.
-          cmake --build build-linux-cuda --parallel 3 \
-            --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops
+          set -o pipefail
+          if ! cmake --build build-linux-cuda --parallel 3 \
+            --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops 2>&1 | tee build-linux-cuda.log; then
+            grep -E "error:|FAILED:|undefined reference|multiple definition" build-linux-cuda.log | head -n 25 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          fi
           ccache --show-stats
 
       - name: Stage Linux CUDA binary bundle
@@ -332,9 +340,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           # Cap concurrency to 3 on 4-vCPU/16GB Windows runners to avoid pagefile thrashing on KVarN templates.
+          $ErrorActionPreference = "Continue"
           & cmake --build build-win-cuda-v100 --parallel 3 `
-            --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops 2>&1 | Tee-Object -FilePath build-win-cuda.log
+          $buildExit = $LASTEXITCODE
+          if ($buildExit -ne 0) {
+            Select-String -Path build-win-cuda.log -Pattern "error C\d+|error:|FAILED:|LNK\d+|fatal error" | Select-Object -First 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $buildExit
+          }
+          $ErrorActionPreference = "Stop"
 
           & sccache --show-stats
           & sccache --stop-server | Out-Null
