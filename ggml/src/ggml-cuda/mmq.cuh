@@ -569,7 +569,14 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
     const bool y_scale_used = type == GGML_TYPE_NVFP4 && y_scale != nullptr;
 
 #if defined(VOLTA_MMA_AVAILABLE)
-    if constexpr (type == GGML_TYPE_Q4_K) {
+    // The Volta m8n8k4 vec_dot specializations in mmq-vec-dot.cuh (Q4_K, Q5_K, Q6_K, IQ4_XS) fill
+    // this per-thread fragment layout instead of the dp4a one, so they need this write-back. The
+    // predicate must stay identical to the one guarding those vec_dot bodies.
+    constexpr bool volta_mma_layout = type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+        type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS;
+    if constexpr (volta_mma_layout) {
+        static_assert(I == 16*nwarps, "the Volta mma write-back needs a 16-row tile per warp");
+
         const int i_base = threadIdx.y * 16;
         const int qp     = (threadIdx.x % 16) / 4;
         const int qp_row = qp & 1;

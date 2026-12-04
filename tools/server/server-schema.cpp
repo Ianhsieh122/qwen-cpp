@@ -573,8 +573,19 @@ task_params eval_llama_cmpl_schema(
     }
 
     common_validate_reasoning_loop_guard_params(params.reasoning_loop_guard);
-    // Usage accounting observes reasoning state independently of loop detection.
-    params.sampling.reasoning_budget_tracking = true;
+
+    // The reasoning budget sampler is the only consumer of the reasoning state, and creating it
+    // makes common_sampler_init() disable backend sampling: the whole sampler chain (including the
+    // temperature/top-k/top-p chain over the full vocab) would then run on the CPU and copy the
+    // logits across the bus on every step. Only ask for reasoning-state tracking when something
+    // actually consumes it, so that `--backend-sampling` stays effective on models with reasoning
+    // tags when the loop guard is off and the token budget is unlimited. The condition mirrors
+    // common_params_parse() in common/arg.cpp.
+    params.sampling.reasoning_budget_tracking =
+        params.reasoning_loop_guard.mode != COMMON_REASONING_LOOP_GUARD_OFF ||
+        params.sampling.reasoning_budget_tokens >= 0 ||
+        params.sampling.reasoning_control ||
+        !params.sampling.backend_sampling;
 
     // debugging
     {

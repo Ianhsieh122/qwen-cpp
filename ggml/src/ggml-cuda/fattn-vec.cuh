@@ -719,6 +719,9 @@ static __global__ void flash_attn_ext_vec_gqa(
     constexpr float LN2   = 0.6931471805599453f;
 
     // Q is kept in half2 form: 48 registers for D=256/GQA=6 fits Volta without spilling.
+    // GQA=8 (QSA with 8 query heads per KV head) needs ~144 registers/thread including the
+    // 8 x 4 float2 VKQ accumulators; __launch_bounds__(128, 2) leaves 256 registers/thread on
+    // Volta, so it still fits without spilling.
     half2  Q_reg[GQA][h2_per_lane];
     float2 VKQ[GQA][h2_per_lane];
     float KQ_max[GQA];
@@ -924,9 +927,12 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
         float max_bias = 0.0f;
         memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
         const int gqa_ratio = Q->ne[2] / K->ne[2];
+        // GQA=8 serviced by flash_attn_ext_vec_gqa<D, 8> (QSA / Gated Attention with 8 query
+        // heads per KV head). A ratio divisible by both 6 and 8 keeps the existing GQA=6 tile.
+        const bool gqa8 = gqa_ratio % 8 == 0 && gqa_ratio % 6 != 0;
         constexpr size_t k_align = type_K == GGML_TYPE_F16 ? 16 : 2;
         constexpr size_t v_align = type_V == GGML_TYPE_F16 ? 16 : 2;
-        if (Q->ne[1] == 1 && Q->ne[2] % K->ne[2] == 0 && gqa_ratio % 6 == 0 &&
+        if (Q->ne[1] == 1 && Q->ne[2] % K->ne[2] == 0 && (gqa_ratio % 6 == 0 || gqa8) &&
                 max_bias == 0.0f && (!mask || mask->ne[2] == 1) &&
                 dst->src[5] == nullptr && !ggml_flash_attn_ext_has_indexed_bias(dst) &&
                 reinterpret_cast<uintptr_t>(Q->data) % 16 == 0 && Q->nb[2] % 16 == 0 && Q->nb[3] % 16 == 0 &&
@@ -937,6 +943,13 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
             constexpr int nbatch_fa = 64;
             const bool need_f16_K = type_K == GGML_TYPE_F16;
             const bool need_f16_V = type_V == GGML_TYPE_F16;
+            if (gqa8) {
+                fattn_kernel_t fattn_kernel = logit_softcap == 0.0f ?
+                    flash_attn_ext_vec_gqa<D, 8, type_K, type_V, false> :
+                    flash_attn_ext_vec_gqa<D, 8, type_K, type_V, true>;
+                launch_fattn<D, 1, 8, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, nbatch_fa, need_f16_K, need_f16_V, false, false);
+                return;
+            }
             fattn_kernel_t fattn_kernel = logit_softcap == 0.0f ?
                 flash_attn_ext_vec_gqa<D, 6, type_K, type_V, false> :
                 flash_attn_ext_vec_gqa<D, 6, type_K, type_V, true>;

@@ -7,6 +7,7 @@ llama_add_compile_flags()
 set(LLAMA_MODELS_SOURCES
     models/delta-net-base.cpp
     models/qwen35.cpp
+    models/qwen4exp.cpp
     models/dflash.cpp
     models/dflash2.cpp
 )

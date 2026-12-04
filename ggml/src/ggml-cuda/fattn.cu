@@ -120,8 +120,11 @@ void ggml_cuda_flash_attn_ext_compact_mask(
     const dim3 block_dim(256, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params(blocks_num, block_dim, 0, stream);
     // the last group of queries is partial only if ncols1 does not divide n_queries
-    GGML_ASSERT(ncols1 == 1 || ncols1 == 8);
+    // ncols1 == 4 is the Volta 32-column MMA tile (ncols2 == 8); 8 is the wider 64-column tile.
+    GGML_ASSERT(ncols1 == 1 || ncols1 == 4 || ncols1 == 8);
     const auto kernel = ncols1 == 1       ? flash_attn_mask_to_sparse_indices<1, false> :
+                        ncols1 == 4       ? (n_queries % 4 != 0 ? flash_attn_mask_to_sparse_indices<4, true>
+                                                                : flash_attn_mask_to_sparse_indices<4, false>) :
                         n_queries % 8 != 0 ? flash_attn_mask_to_sparse_indices<8, true>  :
                                              flash_attn_mask_to_sparse_indices<8, false>;
     ggml_cuda_kernel_launch(kernel, launch_params,
@@ -150,12 +153,19 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
         return false;
     }
 
+    // The Volta m8n8k4 MMA kernel only emits device code for 32 and 64 Q columns, so a sparse
+    // gather narrower than one 32-column tile has no kernel body at all and must stay dense.
+    if (volta_mma_available(cc) && ncols1*ncols2 < 32) {
+        return false;
+    }
+
     const int32_t n_kv_max = ggml_get_op_params_i32(dst, 4);
 
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
-    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
+    return ((GGML_CUDA_CC_IS_NVIDIA(cc) && (turing_mma_available(cc) || volta_mma_available(cc))) || amd_mfma_available(cc)) &&
+        dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
         mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
@@ -761,7 +771,16 @@ enum best_fattn_kernel {
 // directly. The hint is applied only after the tail wrapper has produced an
 // aligned, contiguous pass that satisfies the ordinary vector eligibility
 // contract below.
-static constexpr int GGML_CUDA_FATTN_OP_PARAM_FORCE_VEC = 7;
+//
+// Slot 11 is deliberately chosen: FLASH_ATTN_EXT slots 0..10 are already taken
+// (scale, max_bias, logit_softcap, PREC, sparse n_kv_max, TAIL_BODYLESS,
+// TAIL_HISTORY_SLOTS, KVARN_WINDOW_CHUNK, KVARN_NON_CAUSAL_MASK, KVARN_DOMAIN,
+// INDEXED_BIAS), and the previous value 7 collided with
+// GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK, which the KVarN MMA
+// dispatcher reads as its KV window-chunk size.
+static constexpr int GGML_CUDA_FATTN_OP_PARAM_FORCE_VEC = 11;
+static_assert(GGML_CUDA_FATTN_OP_PARAM_FORCE_VEC != GGML_FLASH_ATTN_EXT_OP_PARAM_KVARN_WINDOW_CHUNK,
+    "FORCE_VEC must not alias the KVarN window-chunk op param");
 
 static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const ggml_tensor * dst) {
 #ifndef FLASH_ATTN_AVAILABLE
@@ -951,12 +970,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         // For Qwen3.8-27B Gated Attention (DKQ=256, DV=256, gqa_ratio=6):
         // Single-token decode (Q->ne[1] == 1) uses the vector kernel (which shares KV across GQA=6 heads
         // for F16/Q8_0/Q4_0 KV), while Volta's m8n8k4 MMA_F16 kernel requires ncols1 * ncols2 >= 32.
+        //
+        // QSA sparse selection (DKQ=256, DV=256, GQA=8, F16 KV, F16 `sel` mask) needs the same routing:
+        // flash_attn_ext_vec_gqa<256, 8> tests every key's 2-byte mask value before loading its
+        // 1024 B of K+V, so deep-context decode reads ~n_active keys instead of the full KV cache.
+        // Without it Volta would fall through to the tile kernel, whose ncols2=1 mask path has no
+        // per-key skip and reads the complete KV cache.
         const bool gqa6_vec_kv_supported =
             (K->type == GGML_TYPE_F16 || K->type == GGML_TYPE_Q8_0 || K->type == GGML_TYPE_Q4_0) &&
             (V->type == GGML_TYPE_F16 || V->type == GGML_TYPE_Q8_0 || V->type == GGML_TYPE_Q4_0);
         if (can_use_vector_kernel && (Q->ne[1] * ncols2 <= 2 ||
                 (Q->ne[1] == 1 && gqa_opt_applies && Q->ne[0] == 256 &&
-                 gqa6_vec_kv_supported && gqa_ratio % 6 == 0))) {
+                 gqa6_vec_kv_supported && (gqa_ratio % 6 == 0 || gqa_ratio % 8 == 0)))) {
             return BEST_FATTN_KERNEL_VEC;
         }
         if (Q->ne[1] * ncols2 < 32) {

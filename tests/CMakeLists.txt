@@ -725,6 +725,8 @@ if (TARGET ggml-cuda AND NOT BUILD_SHARED_LIBS)
     endif()
 endif()
 llama_build_and_test(test-cuda-zero-dim-gemm.cpp ARGS ${PROJECT_SOURCE_DIR}/ggml/src/ggml-cuda/ggml-cuda.cu)
+# Volta (sm_70) in-place QPN weight repacking: round trip + backend buffer lifecycle
+llama_build_and_test(test-volta-qpn.cpp LINK ggml LABEL cuda)
 llama_build_and_test(test-cpu-out-prod.cpp)
 llama_build_and_test(test-cpu-fattn-support.cpp)
 

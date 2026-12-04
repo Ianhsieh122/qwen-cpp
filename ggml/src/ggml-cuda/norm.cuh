@@ -9,6 +9,9 @@ void ggml_cuda_op_group_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 
 void ggml_cuda_op_rms_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// RMS_NORM(x) -> MUL by w. w is F32 and only has to broadcast over the rows of x: both the usual
+// 1-D gamma [ne0] and a multi-dimensional gamma such as the 2-D [ne0, ne1] weights of the qwen4exp
+// hyper-connection mixers fuse into the same kernel (see rms_norm_f32 in norm.cu).
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor);
 
 void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * scale_tensor);

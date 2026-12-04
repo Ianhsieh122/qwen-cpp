@@ -170,6 +170,9 @@ static __global__ void rms_norm_f32(const T *     x,
 
             [[maybe_unused]] const float * mulc = nullptr;
             if constexpr (do_multiply) {
+                // the weight broadcasts over the rows/channels/samples of x, so it may have more than
+                // one non-unit dimension: a 1-D gamma [ne0] (mul_nrows == 1) and the 2-D gamma
+                // [ne0, ne1] of the qwen4exp hyper-connection mixers both resolve to one row here
                 const uint32_t mul_row     = fastmodulo(row, mul_nrows_packed);
                 const uint32_t mul_channel = fastmodulo(channel, mul_nchannels_packed);
                 const uint32_t mul_sample  = fastmodulo(sample, mul_nsamples_packed);

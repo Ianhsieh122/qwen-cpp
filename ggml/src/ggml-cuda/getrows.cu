@@ -1,6 +1,7 @@
 #include "getrows.cuh"
 #include "dequantize.cuh"
 #include "convert.cuh"
+#include "mm-volta-qpn.cuh"
 
 template<int qk, int qr, dequantize_kernel_t dequantize_kernel, typename dst_t>
 static __global__ void k_get_rows(
@@ -488,8 +489,26 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src1->nb[0] == ggml_type_size(src1->type));
     GGML_ASSERT(dst->nb[0]  == ggml_type_size(dst->type));
 
-    get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
+    // Volta QPN: a repacked weight buffer holds the panel layout, which this gather cannot
+    // read. Materialize the byte-exact native layout for the duration of the gather. Tensors
+    // that were never repacked (the overwhelmingly common case, including token embeddings)
+    // take the original path unchanged.
+    void * src0_native = nullptr;
+    const void * src0_data = src0->data;
+    if (ggml_is_contiguously_allocated(src0)) {
+        src0_native = ggml_cuda_volta_qpn_native_copy(ctx.device, src0, stream);
+        if (src0_native != nullptr) {
+            src0_data = src0_native;
+        }
+    }
+
+    get_rows_cuda(src0_data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+
+    if (src0_native != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        ggml_cuda_volta_qpn_release_native(src0_native);
+    }
 }
 
 void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

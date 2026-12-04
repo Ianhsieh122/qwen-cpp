@@ -41,6 +41,7 @@
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/mmvdq.cuh"
+#include "ggml-cuda/mm-volta-qpn.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -901,7 +902,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const ggml_cuda_graph_ke
                 return (size_t) v;
             }
         }
-        return 12;
+        return 24;
     }();
 
     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
@@ -1120,6 +1121,7 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    ggml_cuda_volta_qpn_unregister_range(ctx->device, ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -1158,6 +1160,8 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    // A raw write invalidates the QPN panel layout for this tensor.
+    ggml_cuda_volta_qpn_unregister_ptr(ctx->device, tensor->data);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1168,12 +1172,38 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_cuda_set_device(ctx->device);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    // Full-tensor upload of an eligible weight: repack in place into the QPN panel layout.
+    // Partial uploads and ineligible tensors keep (or return to) the native layout.
+    ggml_cuda_volta_qpn_maybe_repack_upload(ctx->device, tensor, offset == 0 && size == ggml_nbytes(tensor),
+                                            cudaStreamPerThread);
 }
 
 static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+
+    // A repacked tensor is read back through a byte-exact native-layout scratch copy so the
+    // QPN panel layout never leaks into ggml_backend_tensor_get().
+    if (size > 0 && ggml_cuda_volta_qpn_is_repacked_ptr(ctx->device, tensor->data)) {
+        const size_t native_nbytes = ggml_nbytes(tensor);
+        if (offset <= native_nbytes && size <= native_nbytes - offset) {
+            void * scratch = nullptr;
+            if (cudaMalloc(&scratch, native_nbytes) == cudaSuccess) {
+                if (ggml_cuda_volta_qpn_unpack_to_scratch(ctx->device, tensor, scratch, native_nbytes, cudaStreamPerThread)) {
+                    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) scratch + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+                    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+                    CUDA_CHECK(cudaFree(scratch));
+                    return;
+                }
+                CUDA_CHECK(cudaFree(scratch));
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+    }
+
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1183,6 +1213,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_volta_qpn_unregister_ptr(ctx->device, tensor->data);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1198,6 +1229,21 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
+// Repacks every full-tensor upload of a batched set_tensor_n() call and invalidates the QPN
+// registration of every partial upload. Must run after the H2D transfers have completed.
+static void ggml_cuda_volta_qpn_after_set_tensor_n(
+        int device, struct ggml_tensor * const * tensors,
+        const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (sizes[i] == 0) {
+            continue;
+        }
+        ggml_cuda_volta_qpn_maybe_repack_upload(device, tensors[i],
+                                                offsets[i] == 0 && sizes[i] == ggml_nbytes(tensors[i]),
+                                                cudaStreamPerThread);
+    }
+}
+
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
@@ -1205,6 +1251,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+        ggml_cuda_volta_qpn_after_set_tensor_n(ctx->device, tensors, offsets, sizes, n_tensors);
         return;
     }
 
@@ -1221,6 +1268,8 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    ggml_cuda_volta_qpn_after_set_tensor_n(ctx->device, tensors, offsets, sizes, n_tensors);
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
@@ -1228,8 +1277,43 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
+    // Repacked tensors must be read back in their native layout. Unpack them into scratch
+    // copies first, then let the normal batched path copy the requested byte ranges.
+    std::vector<ggml_tensor>         native_tensors(n_tensors);
+    std::vector<void *>              scratch(n_tensors, nullptr);
+    std::vector<const ggml_tensor *> view_tensors(n_tensors, nullptr);
+
+    for (size_t i = 0; i < n_tensors; i++) {
+        view_tensors[i] = tensors[i];
+        if (sizes[i] == 0 || !ggml_cuda_volta_qpn_is_repacked_ptr(ctx->device, tensors[i]->data)) {
+            continue;
+        }
+        const size_t native_nbytes = ggml_nbytes(tensors[i]);
+        if (cudaMalloc(&scratch[i], native_nbytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        if (!ggml_cuda_volta_qpn_unpack_to_scratch(ctx->device, tensors[i], scratch[i], native_nbytes, cudaStreamPerThread)) {
+            CUDA_CHECK(cudaFree(scratch[i]));
+            scratch[i] = nullptr;
+            continue;
+        }
+        native_tensors[i]     = *tensors[i];
+        native_tensors[i].data = scratch[i];
+        view_tensors[i]       = &native_tensors[i];
+    }
+
+    const auto release_scratch = [&]() {
+        for (void * ptr : scratch) {
+            if (ptr != nullptr) {
+                CUDA_CHECK(cudaFree(ptr));
+            }
+        }
+    };
+
     if (!ggml_cuda_pinned_memory_disabled() &&
-            ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
+            ggml_cuda_get_tensor_n(ctx->device, view_tensors.data(), data, offsets, sizes, n_tensors)) {
+        release_scratch();
         return;
     }
 
@@ -1239,19 +1323,22 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
         }
         CUDA_CHECK(cudaMemcpyAsync(
             data[i],
-            (const char *) tensors[i]->data + offsets[i],
+            (const char *) view_tensors[i]->data + offsets[i],
             sizes[i],
             cudaMemcpyDeviceToHost,
             cudaStreamPerThread));
     }
 
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    release_scratch();
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        // the raw byte copy overwrites the destination, so any QPN registration is stale
+        ggml_cuda_volta_qpn_unregister_ptr(dst_ctx->device, dst->data);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -1304,6 +1391,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
         ggml_backend_buffer_t dst_buf = dsts[i]->view_src ? dsts[i]->view_src->buffer : dsts[i]->buffer;
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src_buf->context;
         ggml_backend_cuda_buffer_context * dst_ctx_i = (ggml_backend_cuda_buffer_context *)dst_buf->context;
+        // the raw byte copy overwrites the destinations, so any QPN registration is stale
+        ggml_cuda_volta_qpn_unregister_ptr(dst_ctx_i->device, dsts[i]->data);
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
         const int dst_physical = ggml_cuda_get_physical_device(dst_ctx_i->device);
         if (src_physical == dst_physical) {
@@ -1325,6 +1414,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_volta_qpn_unregister_range(ctx->device, ctx->dev_ptr, buffer->size);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -2067,9 +2157,21 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_alloc.alloc(ggml_nelements(src0));
 
         if (ggml_is_contiguously_allocated(src0)) {
-            const auto convert_func = traits::convert(src0->type);
-            GGML_ASSERT(convert_func != nullptr);
-            convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            if (ggml_cuda_volta_qpn_is_repacked(ctx.device, src0->data, src0->type, ne01, ne00)) {
+                // The weight buffer holds the sm_70 QPN panel layout, so the regular convert
+                // kernel would read garbage. Use the QPN-aware dequantizer instead.
+                if constexpr (compute_type == GGML_TYPE_F16) {
+                    ggml_cuda_volta_qpn_dequant_to_f16(ctx.device, src0, (half *) src0_alloc.get(), main_stream);
+                } else if constexpr (compute_type == GGML_TYPE_BF16) {
+                    ggml_cuda_volta_qpn_dequant_to_bf16(ctx.device, src0, (nv_bfloat16 *) src0_alloc.get(), main_stream);
+                } else {
+                    ggml_cuda_volta_qpn_dequant_to_f32(ctx.device, src0, (float *) src0_alloc.get(), main_stream);
+                }
+            } else {
+                const auto convert_func = traits::convert(src0->type);
+                GGML_ASSERT(convert_func != nullptr);
+                convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
+            }
             const size_t src0_bs = ggml_blck_size(src0->type);
             s01 *= src0_bs;
             s02 *= src0_bs;
@@ -2304,7 +2406,13 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             compute_type = GGML_TYPE_F32;
         }
         if (GGML_CUDA_CC_IS_NVIDIA(cc) && src1->ne[1] > (cc >= GGML_CUDA_CC_VOLTA ? 8 : 128)) {
-            compute_type = GGML_TYPE_F32;
+            // Volta has no BF16 tensor cores and SGEMM only reaches ~15 TFLOPS, while its FP16
+            // tensor cores run ~8x faster. The F16 impl uses CUDA_R_16F operands with
+            // CUBLAS_COMPUTE_32F accumulation on Volta (see prefer_f32_output below), so convert
+            // the BF16 weights to F16 instead of falling back to SGEMM. GGML_CUDA_CUBLAS_COMPUTE_TYPE
+            // is applied afterwards and still overrides this choice.
+            compute_type = cc == GGML_CUDA_CC_VOLTA && fast_fp16_hardware_available(cc) ?
+                GGML_TYPE_F16 : GGML_TYPE_F32;
         }
     }
     // F16 is the only compute type that can not satisfy a request for BF16
@@ -2378,6 +2486,16 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
+    // Phase 5 route census hook: an sm_70 NVFP4 / F8_E4M3 MUL_MAT whose weight never got repacked
+    // is a fallback to a non-QPN path (MMVQ / MMQ / MMVF / cuBLAS). Cost when the census is off is
+    // one type compare plus one cached-bool read.
+    if ((src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) &&
+            ggml_cuda_volta_qpn_log_enabled() &&
+            ggml_cuda_info().devices[ctx.device].cc == GGML_CUDA_CC_VOLTA &&
+            !ggml_cuda_volta_qpn_is_repacked_ptr(ctx.device, src0->data)) {
+        ggml_cuda_volta_qpn_census_note(src0->type, GGML_CUDA_VOLTA_QPN_ROUTE_FALLBACK);
+    }
+
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
     }
@@ -2389,6 +2507,24 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
+    }
+
+    // Phase 3: a QPN-repacked weight buffer holds the sm_70 panel layout, which only the QPN GEMM
+    // kernels can read. Anything they cannot handle (T > 16, GGML_PREC_F32, batched, a scale shape
+    // the epilogue does not fold, ...) goes to the QPN-aware cuBLAS path, which dequantizes the
+    // panel layout first and keeps the separate weight-scale pass active.
+    if (ggml_is_contiguous(src0) && ne02 == 1 && ne03 == 1 &&
+            ggml_cuda_volta_qpn_is_repacked(ctx.device, src0->data, src0->type, ne01, ne00)) {
+        const ggml_tensor * w_scale = ggml_get_src_scale(dst, 0);
+        if (ggml_cuda_volta_qpn_mul_mat_supported(ctx, src0, src1, dst) &&
+                ggml_cuda_mul_mat_volta_qpn(ctx, src0, src1, dst, w_scale)) {
+            return w_scale != nullptr;
+        }
+        // Route census: the QPN kernels declined (T > 192, GGML_PREC_F32, ...), so this MUL_MAT
+        // runs on the fast QPN-to-FP16 dequant + cuBLAS path.
+        ggml_cuda_volta_qpn_census_note(src0->type, GGML_CUDA_VOLTA_QPN_ROUTE_CUBLAS_QPN);
+        ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return false;
     }
 
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
@@ -5634,6 +5770,27 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_memory_checkpoint") == 0) {
         return (void *)ggml_backend_cuda_memory_checkpoint;
+    }
+    // Volta QPN helpers used by tests/test-volta-qpn.cpp. Exposed here because ggml-cuda.dll
+    // only exports GGML_BACKEND_API symbols and proc addresses.
+    if (strcmp(name, "ggml_cuda_volta_qpn_run_roundtrip_test") == 0) {
+        return (void *)ggml_cuda_volta_qpn_run_roundtrip_test;
+    }
+    if (strcmp(name, "ggml_cuda_volta_qpn_is_repacked") == 0) {
+        return (void *)ggml_cuda_volta_qpn_is_repacked_ptr;
+    }
+    if (strcmp(name, "ggml_cuda_volta_qpn_prefill_route") == 0) {
+        return (void *)ggml_cuda_volta_qpn_prefill_route;
+    }
+    // Phase 5 route census: print the summary block / read the counters from a test.
+    if (strcmp(name, "ggml_cuda_volta_qpn_print_census") == 0) {
+        return (void *)ggml_cuda_volta_qpn_print_census;
+    }
+    if (strcmp(name, "ggml_cuda_volta_qpn_get_census") == 0) {
+        return (void *)ggml_cuda_volta_qpn_get_census;
+    }
+    if (strcmp(name, "ggml_cuda_volta_qpn_reset_census") == 0) {
+        return (void *)ggml_cuda_volta_qpn_reset_census;
     }
     return nullptr;
 }

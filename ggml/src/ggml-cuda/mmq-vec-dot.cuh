@@ -7,6 +7,70 @@ using namespace ggml_cuda_mma;
 
 #include "mmq.cuh"
 
+#if defined(VOLTA_MMA_AVAILABLE)
+// Volta sm_70 in-register 4-bit nibble -> FP16 half2 unpacker using prmt.b32 + lop3.b32
+// Unpacks 4 nibbles (at bit shift 0 or 4) from a 32-bit word into 2 half2 registers in {0.0h .. 15.0h} scaled by sc.
+static __device__ __forceinline__ void ggml_cuda_volta_unpack_q4_4_scaled(
+        const int v, const int shift, const half2 sc_h2, const half2 neg_1024_sc_h2, half2 & out0, half2 & out1) {
+    const uint32_t q = (uint32_t)(v >> shift);
+    const uint32_t magic = 0x64006400u; // IEEE-754 FP16 half2(1024.0f, 1024.0f)
+    uint32_t p0 = __byte_perm(q, magic, 0x7170);
+    uint32_t p1 = __byte_perm(q, magic, 0x7372);
+    asm("lop3.b32 %0, %0, 0x000f000f, 0x64006400, 0xea;" : "+r"(p0));
+    asm("lop3.b32 %0, %0, 0x000f000f, 0x64006400, 0xea;" : "+r"(p1));
+    const half2 neg_1024 = __float2half2_rn(-1024.0f);
+    // Exact integer nibble in {0.0h .. 15.0h}, then exact integer product nibble * sc in {0.0h .. 945.0h}
+    out0 = __hmul2(__hadd2(reinterpret_cast<const half2 &>(p0), neg_1024), sc_h2);
+    out1 = __hmul2(__hadd2(reinterpret_cast<const half2 &>(p1), neg_1024), sc_h2);
+    GGML_UNUSED(neg_1024_sc_h2);
+}
+
+// Volta sm_70 in-register int8 -> FP16 half2 unpacker using prmt.b32 + XOR sign flip
+static __device__ __forceinline__ void ggml_cuda_volta_unpack_q8_4(
+        const int u, half2 & out0, half2 & out1) {
+    const uint32_t x = (uint32_t)u ^ 0x80808080u;
+    const uint32_t magic = 0x64006400u; // 1024.0h
+    const uint32_t p0 = __byte_perm(x, magic, 0x7170);
+    const uint32_t p1 = __byte_perm(x, magic, 0x7372);
+    const half2 neg_1152 = __float2half2_rn(-1152.0f); // -(1024 + 128)
+    out0 = __hadd2(reinterpret_cast<const half2 &>(p0), neg_1152);
+    out1 = __hadd2(reinterpret_cast<const half2 &>(p1), neg_1152);
+}
+
+// Volta sm_70 in-register 5-bit (unsigned, {0..31}) byte -> FP16 half2 unpacker.
+// Unlike the 4-bit variant the whole byte is kept: Q5_K holds one 5-bit value per byte, so no
+// nibble mask is applied. Every byte * sc product stays below 2^11 and is therefore exact in FP16.
+static __device__ __forceinline__ void ggml_cuda_volta_unpack_q5_4_scaled(
+        const int v, const half2 sc_h2, half2 & out0, half2 & out1) {
+    const uint32_t q = (uint32_t)v;
+    const uint32_t magic = 0x64006400u; // IEEE-754 FP16 half2(1024.0f, 1024.0f)
+    const uint32_t p0 = __byte_perm(q, magic, 0x7170);
+    const uint32_t p1 = __byte_perm(q, magic, 0x7372);
+    const half2 neg_1024 = __float2half2_rn(-1024.0f);
+    // Exact integer byte in {0.0h .. 31.0h}, then exact integer product byte * sc in {0.0h .. 1953.0h}
+    out0 = __hmul2(__hadd2(reinterpret_cast<const half2 &>(p0), neg_1024), sc_h2);
+    out1 = __hmul2(__hadd2(reinterpret_cast<const half2 &>(p1), neg_1024), sc_h2);
+}
+
+// Volta sm_70 m8n8k4 step: c += A(8x4 fp16, row major) * B(4x8 fp16, col major).
+// The 8 fp32 accumulators are this thread's fragment of the warp-wide 32x8 accumulator tile, i.e.
+// 2 rows x the 4 columns (tid_qp & 2) + {(l & 5)} (see the write-back for the exact mapping).
+static __device__ __forceinline__ void ggml_cuda_volta_mma_m8n8k4(
+        float * __restrict__ c, const half2 a0, const half2 a1, const half2 b0, const half2 b1) {
+    const int a0_i = reinterpret_cast<const int &>(a0);
+    const int a1_i = reinterpret_cast<const int &>(a1);
+    const int b0_i = reinterpret_cast<const int &>(b0);
+    const int b1_i = reinterpret_cast<const int &>(b1);
+
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+        "{%0, %1, %2, %3, %4, %5, %6, %7};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]),
+          "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+        : "r"(a0_i), "r"(a1_i), "r"(b0_i), "r"(b1_i));
+}
+#endif // defined(VOLTA_MMA_AVAILABLE)
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1_dp4a(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -117,6 +181,80 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const float * x_df = (const float *) x_qs + txs.qs;
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
+
+#if defined(VOLTA_MMA_AVAILABLE)
+    if constexpr (type == GGML_TYPE_IQ4_XS) {
+        // Volta sm_70 Tensor Core (mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32) IQ4_XS x Q8_1
+        // kernel. Same warp geometry as the Q4_K kernel below (A row i_a, C rows i_out(l), columns
+        // (tid_qp & 2) + (l & 5)). IQ4_XS stores one signed 4-bit value ({-8..7}) per byte, so A is
+        // the exact value; the per-32-element block scale x_df = d*(ls - 32) of the row that owns
+        // acc[l] is applied to the fp32 accumulators, so there is no min term to track (the -32
+        // offset of ls is already folded into x_df) and every product stays exact. The q8_1 side
+        // uses the D4 layout, i.e. one float scale per 32 values.
+        static_assert(I == 16*nwarps, "the Volta IQ4_XS mma kernel needs a 16-row tile per warp");
+
+        const int i_base  = threadIdx.y * 16;
+        const int qp      = (threadIdx.x % 16) / 4;
+        const int qp_row  = qp & 1;
+        const int qp_k    = qp >> 1;
+        const int half_w  = threadIdx.x / 16;
+        const int tid_qp  = threadIdx.x % 4;
+
+        const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+        const int c_b = half_w * 4 + tid_qp;
+
+#pragma unroll
+        for (int j0 = 0; j0 < J; j0 += 8) {
+            const int j_b = j0 + c_b;
+
+            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_TILE_NE_K/2) {
+                const int k0 = k00 + k01;
+                const int * v_a = &x_qs[i_a * (2*MMQ_TILE_NE_K + 1) + k0];
+
+                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    // Block sub is 32 K elements == 8 tile words; this lane owns its qp_k half.
+                    const int k_int_base = qp_k * 4;
+                    const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
+                    const int yb = (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1) + sub;
+
+                    float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        half2 a0, a1, b0, b1;
+                        ggml_cuda_volta_unpack_q8_4(v_a[8 * sub + k_int_base + s], a0, a1);
+                        ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
+                        ggml_cuda_volta_mma_m8n8k4(c_sub, a0, a1, b0, b1);
+                    }
+
+                    // acc[l] holds column c_d(l) = (tid_qp & 2) + (l & 5) of C row i_out(l & 3).
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        const int c_d = (tid_qp & 2) + (l & 5);
+                        const int i_l = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
+                        const float df = x_df[i_l*(2*MMQ_TILE_NE_K/QI8_0) + i_l/(QI8_0/2) + k0/QI8_0 + sub];
+                        acc[l] += c_sub[l] * (y_df[(j0 + c_d) * MMQ_TILE_Y_K + yb] * df);
+                    }
+                }
+
+                // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8).
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
+                    const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
+                    const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+                    const float dot_sum = mine + recv;
+
+                    sum[(j0 / 8) * 4 + l] += dot_sum;
+                }
+            }
+        }
+        return;
+    }
+#endif // defined(VOLTA_MMA_AVAILABLE)
 
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += VDR_Q8_0_Q8_1_MMQ) {
@@ -910,37 +1048,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-#if defined(VOLTA_MMA_AVAILABLE)
-// Volta sm_70 in-register 4-bit nibble -> FP16 half2 unpacker using prmt.b32 + lop3.b32
-// Unpacks 4 nibbles (at bit shift 0 or 4) from a 32-bit word into 2 half2 registers in {0.0h .. 15.0h} scaled by sc.
-static __device__ __forceinline__ void ggml_cuda_volta_unpack_q4_4_scaled(
-        const int v, const int shift, const half2 sc_h2, const half2 neg_1024_sc_h2, half2 & out0, half2 & out1) {
-    const uint32_t q = (uint32_t)(v >> shift);
-    const uint32_t magic = 0x64006400u; // IEEE-754 FP16 half2(1024.0f, 1024.0f)
-    uint32_t p0 = __byte_perm(q, magic, 0x7170);
-    uint32_t p1 = __byte_perm(q, magic, 0x7372);
-    asm("lop3.b32 %0, %0, 0x000f000f, 0x64006400, 0xea;" : "+r"(p0));
-    asm("lop3.b32 %0, %0, 0x000f000f, 0x64006400, 0xea;" : "+r"(p1));
-    const half2 neg_1024 = __float2half2_rn(-1024.0f);
-    // Exact integer nibble in {0.0h .. 15.0h}, then exact integer product nibble * sc in {0.0h .. 945.0h}
-    out0 = __hmul2(__hadd2(reinterpret_cast<const half2 &>(p0), neg_1024), sc_h2);
-    out1 = __hmul2(__hadd2(reinterpret_cast<const half2 &>(p1), neg_1024), sc_h2);
-    GGML_UNUSED(neg_1024_sc_h2);
-}
-
-// Volta sm_70 in-register int8 -> FP16 half2 unpacker using prmt.b32 + XOR sign flip
-static __device__ __forceinline__ void ggml_cuda_volta_unpack_q8_4(
-        const int u, half2 & out0, half2 & out1) {
-    const uint32_t x = (uint32_t)u ^ 0x80808080u;
-    const uint32_t magic = 0x64006400u; // 1024.0h
-    const uint32_t p0 = __byte_perm(x, magic, 0x7170);
-    const uint32_t p1 = __byte_perm(x, magic, 0x7372);
-    const half2 neg_1152 = __float2half2_rn(-1152.0f); // -(1024 + 128)
-    out0 = __hadd2(reinterpret_cast<const half2 &>(p0), neg_1152);
-    out1 = __hadd2(reinterpret_cast<const half2 &>(p1), neg_1152);
-}
-#endif // defined(VOLTA_MMA_AVAILABLE)
-
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
@@ -1089,6 +1196,87 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const half2 * y_ds = (const half2 *) y;
 
+#if defined(VOLTA_MMA_AVAILABLE)
+    // Volta sm_70 Tensor Core (mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32) Q5_K x Q8_1 kernel.
+    // Same warp geometry as the Q4_K kernel below: each warp owns 16 rows, and the four hardware
+    // m8n8k4 quadpairs of a warp split into 2 row halves x 2 K halves. Unlike Q4_K, Q5_K stores one
+    // 5-bit value per byte, so the 16 K elements of a lane sit in 4 consecutive tile words (no
+    // nibble split) and the sub-block scale (6 bits) folded into A keeps every product exact.
+    static_assert(I == 16*nwarps, "the Volta Q5_K mma kernel needs a 16-row tile per warp");
+
+    const int i_base  = threadIdx.y * 16;
+    const int qp      = (threadIdx.x % 16) / 4;
+    const int qp_row  = qp & 1;
+    const int qp_k    = qp >> 1;
+    const int half_w  = threadIdx.x / 16;
+    const int tid_qp  = threadIdx.x % 4;
+
+    // Row index in tile_x loaded by this thread for matrix A (m8n8k4 row-major):
+    const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+    // Column offset within an 8-column block j0 loaded by this thread for matrix B (m8n8k4 col-major):
+    const int c_b = half_w * 4 + tid_qp;
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += 8) {
+        const int j_b = j0 + c_b;
+
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
+            const int k0 = k00 + k01;
+            const uint8_t * sc_a = ((const uint8_t *) &x_sc[i_a * (MMQ_TILE_NE_K/8) + i_a/8 + k0/32]) + 2*(k01/16);
+            const int * v_a = &x_qs[i_a * (2*MMQ_TILE_NE_K + 1) + k0];
+
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                // Block sub is 32 K elements == 8 tile words; this lane owns its qp_k half.
+                const half2 sc_h2 = __float2half2_rn((float) sc_a[sub]);
+                const int k_int_base = qp_k * 4;
+                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
+
+                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    half2 a0, a1, b0, b1;
+                    ggml_cuda_volta_unpack_q5_4_scaled(v_a[8 * sub + k_int_base + s], sc_h2, a0, a1);
+                    ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
+                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0, a1, b0, b1);
+                }
+
+                // Scale each column c_d(l) = (tid_qp & 2) + (l & 5) by d_B(j0 + c_d, sub):
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int c_d = (tid_qp & 2) + (l & 5);
+                    const float d_b = __low2float(y_ds[(j0 + c_d) * MMQ_TILE_Y_K + k01/QI8_1 + sub]);
+                    acc[l] += c_sub[l] * d_b;
+                }
+            }
+
+            // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8):
+            // Threads with qp_k == 0 keep columns 0..3 (l = 0..3);
+            // Threads with qp_k == 1 keep columns 4..7 (l = 4..7).
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
+                const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
+                const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+                const float dot_sum = mine + recv;
+
+                const int i_out = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
+                const int j_out = j0 + qp_k * 4 + (tid_qp & 2) + (l & 1);
+
+                const float2 dm_out = __half22float2(x_dm[i_out]);
+                const uint8_t * sc_out = ((const uint8_t *) &x_sc[i_out * (MMQ_TILE_NE_K/8) + i_out/8 + k0/32]) + 2*(k01/16);
+                const half2 ds0 = y_ds[j_out * MMQ_TILE_Y_K + k01/QI8_1 + 0];
+                const half2 ds1 = y_ds[j_out * MMQ_TILE_Y_K + k01/QI8_1 + 1];
+                const float min_term = dm_out.y * (sc_out[8] * __high2float(ds0) + sc_out[9] * __high2float(ds1));
+
+                sum[(j0 / 8) * 4 + l] += dm_out.x * dot_sum - min_term;
+            }
+        }
+    }
+#else
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
@@ -1109,6 +1297,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+#endif // defined(VOLTA_MMA_AVAILABLE)
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a(
@@ -1132,6 +1321,82 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_df_reg[i0 / warp_size] = x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K];
     }
 
+#if defined(VOLTA_MMA_AVAILABLE)
+    // Volta sm_70 Tensor Core (mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32) Q6_K x Q8_1 kernel.
+    // Same warp geometry as the Q4_K kernel below (A row i_a, C rows i_out(l), columns (tid_qp & 2)
+    // + (l & 5)). Q6_K is the one k-quant whose sub-block scale (int8, |sc| up to 127) can not be
+    // folded into the fp16 A operand without rounding, since |q*sc| reaches 32*127 = 4064 > 2^11,
+    // so A carries the exact signed 6-bit value ({-32..31}) and the int8 sub-block scale is applied
+    // to the fp32 accumulators, using the scale of the row that owns acc[l]: every product is exact.
+    // The q8_1 side uses the D4 layout, i.e. one float scale per 32 values.
+    static_assert(I == 16*nwarps, "the Volta Q6_K mma kernel needs a 16-row tile per warp");
+
+    const int i_base  = threadIdx.y * 16;
+    const int qp      = (threadIdx.x % 16) / 4;
+    const int qp_row  = qp & 1;
+    const int qp_k    = qp >> 1;
+    const int half_w  = threadIdx.x / 16;
+    const int tid_qp  = threadIdx.x % 4;
+
+    const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+    const int c_b = half_w * 4 + tid_qp;
+
+    GGML_UNUSED(x_df_reg);
+
+#pragma unroll
+    for (int j0 = 0; j0 < J; j0 += 8) {
+        const int j_b = j0 + c_b;
+
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
+            const int k0 = k00 + k01;
+            const int * v_a = &x_qs[i_a * (QR6_K*MMQ_TILE_NE_K + 1) + k0];
+
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                // Block sub is 32 K elements == 8 tile words; this lane owns its qp_k half, which is
+                // exactly one Q6_K 16-element sub-block, i.e. one scale byte per row.
+                const int k_int_base = qp_k * 4;
+                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
+                const int yb = (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1) + sub;
+
+                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    half2 a0, a1, b0, b1;
+                    ggml_cuda_volta_unpack_q8_4(v_a[8 * sub + k_int_base + s], a0, a1);
+                    ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
+                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0, a1, b0, b1);
+                }
+
+                // acc[l] holds column c_d(l) = (tid_qp & 2) + (l & 5) of C row i_out(l & 3).
+#pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    const int c_d  = (tid_qp & 2) + (l & 5);
+                    const int i_l  = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
+                    const int8_t * sc6_row = (const int8_t *) &x_sc[i_l * (MMQ_TILE_NE_K/8) + i_l/8 + k0/16];
+                    const float sc6 = (float) sc6_row[2 * sub + qp_k];
+                    acc[l] += c_sub[l] * (y_df[(j0 + c_d) * MMQ_TILE_Y_K + yb] * sc6);
+                }
+            }
+
+            // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8).
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
+                const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
+                const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+                const float dot_sum = mine + recv;
+
+                const int i_out = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
+
+                sum[(j0 / 8) * 4 + l] += x_df[i_out*(MMQ_TILE_NE_K/QI6_K) + i_out/QI6_K] * dot_sum;
+            }
+        }
+    }
+#else
 #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;
@@ -1152,6 +1417,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             }
         }
     }
+#endif // defined(VOLTA_MMA_AVAILABLE)
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(

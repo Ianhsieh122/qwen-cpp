@@ -869,12 +869,40 @@ static __global__ void flash_attn_tile(
 
     __syncthreads();
 
+    // Fast all--inf K/V tile probe (QSA sparse selection): a nbatch_fa tile whose mask value is
+    // -inf for every query row of this CTA contributes nothing to the online softmax, so loading
+    // its K and V rows is pure bandwidth waste. At 160K context with 2048 active keys roughly 98%
+    // of the tiles are dead. The probe reads ncols1 mask values per key (2 B each) instead of
+    // DKQ+DV halves, and costs one CTA-wide reduction per full tile.
+    const bool probe_mask_tiles = maskh != nullptr && !indexed_bias && ne11 >= 4096 && ncols1 <= 8;
+    auto tile_has_visible_key = [&](const int k_VKQ_0) -> int {
+        constexpr int nthreads_probe = nwarps*warp_size;
+        const int tid_probe = threadIdx.y*warp_size + threadIdx.x;
+        int visible = 0;
+        for (int kk = k_VKQ_0 + tid_probe; kk < k_VKQ_0 + nbatch_fa && !visible; kk += nthreads_probe) {
+            if (kk >= ne11) {
+                break;
+            }
+            for (int j = 0; j < ncols1 && !visible; ++j) {
+                if (col_Q_0 + j >= int(ne01.z)) {
+                    continue; // this row produces no output, it must not keep a dead tile alive
+                }
+                visible = __half2float(maskh[int64_t(j)*stride_mask + kk]) != -INFINITY;
+            }
+        }
+        return visible;
+    };
+
     // Main loop over KV cache:
     const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
     if (ncols2 == 1) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
+            if (probe_mask_tiles && __syncthreads_or(tile_has_visible_key(k_VKQ_0)) == 0) {
+                k_VKQ_0 += gridDim.y*nbatch_fa;
+                continue;
+            }
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, indexed_bias>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
@@ -890,6 +918,11 @@ static __global__ void flash_attn_tile(
     } else {
         // Branch without out-of-bounds checks.
         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
+            // Only whole tiles inside k_VKQ_max are probed, the OOB tail is always computed.
+            if (probe_mask_tiles && k_VKQ_0 + nbatch_fa <= k_VKQ_max &&
+                    __syncthreads_or(tile_has_visible_key(k_VKQ_0)) == 0) {
+                continue;
+            }
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, indexed_bias>
                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,

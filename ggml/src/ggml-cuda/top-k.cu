@@ -292,6 +292,282 @@ static void top_k_radix_cuda(
     }
 }
 
+// The radix path above reads every row once per histogram pass, four passes in all, and once more
+// to gather, which at the QSA shapes (ncols = 40960, k = 512, nrows = 1024) is five times the row
+// bytes. One pass with an eleven bit histogram on the ordered key narrows the k-th largest down to
+// a single bucket, so the second pass can collect that bucket into shared memory and pick the exact
+// top k there: two reads of the row instead of five, independent of k.
+// Rows are ordered by (ordered key, lowest column first), the same tie breaking as the gather pass.
+#define TOPK_HIST_RADIX_BITS 11
+#define TOPK_HIST_NBINS      (1 << TOPK_HIST_RADIX_BITS)
+#define TOPK_HIST_CAND       2048   // boundary candidates held in shared memory
+#define TOPK_HIST_BLOCK      256
+#define TOPK_HIST_ITEMS      4
+
+// shared memory: one histogram, the buffered boundary candidates and the per thread group sums
+#define TOPK_HIST_SMEM ((size_t) (TOPK_HIST_NBINS + 2 * TOPK_HIST_CAND) * sizeof(int) + 2048)
+
+template <int BLOCK_SIZE, int ITEMS_PER_THREAD>
+static __global__ void top_k_hist_cuda(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        const int ncols,
+        const int64_t nrows,
+        const int k) {
+    constexpr int RADIX_BITS       = TOPK_HIST_RADIX_BITS;
+    constexpr int NBINS            = TOPK_HIST_NBINS;
+    constexpr int NBINS_PER_THREAD = NBINS / BLOCK_SIZE;
+    constexpr int CAP              = TOPK_HIST_CAND;
+    constexpr int WARP             = ggml_cuda_get_physical_warp_size();
+    constexpr int N_WARPS          = BLOCK_SIZE / WARP;
+
+    static_assert(NBINS % BLOCK_SIZE == 0, "the block must cover the histogram");
+    static_assert(NBINS_PER_THREAD * BLOCK_SIZE == NBINS, "one group of bins per thread");
+
+    __shared__ int      histogram[NBINS];
+    __shared__ uint32_t cand_key[CAP];
+    __shared__ int      cand_col[CAP];
+    __shared__ int      part_sum[BLOCK_SIZE];
+    __shared__ int      warp_ties[N_WARPS];
+    __shared__ int      s_bin;
+    __shared__ int      s_above;    // keys above the boundary bucket, summed over the levels
+    __shared__ int      s_count;    // keys inside the boundary bucket
+    __shared__ int      s_append;   // appends into the output slots that are already decided
+    __shared__ int      s_ties;     // appends into the candidate buffer
+
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP;
+    const int warp = tid / WARP;
+    for (int64_t row = blockIdx.x; row < nrows; row += gridDim.x) {
+        const float * row_src = src + (size_t) row * ncols;
+        int *         row_dst = dst + (size_t) row * k;
+
+        uint32_t prefix      = 0;
+        uint32_t prefix_mask = 0;
+        int      above       = 0;
+        int      desired     = k;
+        int      shift       = 32 - RADIX_BITS;
+
+        for (;;) {
+            // pass - histogram of the elements of the current prefix, by the bits of this level
+
+            for (int bin = tid; bin < NBINS; bin += BLOCK_SIZE) {
+                histogram[bin] = 0;
+            }
+            __syncthreads();
+
+            for (int base = 0; base < ncols; base += BLOCK_SIZE * ITEMS_PER_THREAD) {
+#pragma unroll
+                for (int it = 0; it < ITEMS_PER_THREAD; ++it) {
+                    const int col = base + it * BLOCK_SIZE + tid;
+                    if (col < ncols) {
+                        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+                        if ((key & prefix_mask) == prefix) {
+                            atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            // the highest bucket whose count reaches the remaining desired rank is the boundary
+
+            int group_sum = 0;
+#pragma unroll
+            for (int b = 0; b < NBINS_PER_THREAD; ++b) {
+                group_sum += histogram[tid * NBINS_PER_THREAD + b];
+            }
+            part_sum[tid] = group_sum;
+            __syncthreads();
+
+            if (tid == 0) {
+                int cum = 0;
+                int bin = -1;
+                for (int g = BLOCK_SIZE - 1; g >= 0 && bin < 0; --g) {
+                    if (cum + part_sum[g] >= desired) {
+                        for (int b = NBINS_PER_THREAD - 1; b >= 0; --b) {
+                            const int cnt = histogram[g * NBINS_PER_THREAD + b];
+                            if (cum + cnt >= desired) {
+                                bin = g * NBINS_PER_THREAD + b;
+                                break;
+                            }
+                            cum += cnt;
+                        }
+                    } else {
+                        cum += part_sum[g];
+                    }
+                }
+                s_bin   = bin;
+                s_above = above + cum;
+                s_count = bin < 0 ? 0 : histogram[bin];
+            }
+            __syncthreads();
+
+            const int bin   = s_bin;
+            const int count = s_count;
+            if (bin < 0) {
+                // cannot happen for a non empty row, but leave the output consistent
+                for (int i = tid; i < k; i += BLOCK_SIZE) {
+                    row_dst[i] = 0;
+                }
+                break;
+            }
+
+            above   = s_above;
+            desired = k - above;
+            prefix |= (uint32_t) bin << shift;
+            prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+
+            if (count > CAP && shift > 0) {
+                // too many candidates for shared memory, refine the bucket with the next bits
+                shift = shift == 32 - RADIX_BITS ? 32 - 2 * RADIX_BITS : 0;
+                continue;
+            }
+
+            const uint32_t bucket = prefix >> shift;
+
+            if (count > CAP) {
+                // shift == 0, so the bucket holds one value only: the slots that remain are taken by
+                // the lowest columns. each warp owns a contiguous range of the row and walks it in
+                // column order, so the global order of the ties is the order of the warps.
+                if (tid < N_WARPS) {
+                    warp_ties[tid] = 0;
+                }
+                if (tid == 0) {
+                    s_append = 0;
+                }
+                __syncthreads();
+
+                const int chunk = (ncols + N_WARPS - 1) / N_WARPS;
+                const int w_end = (warp + 1) * chunk < ncols ? (warp + 1) * chunk : ncols;
+
+                int my_ties = 0;
+                for (int col = warp * chunk + lane; col < w_end; col += WARP) {
+                    const uint32_t key = top_k_float_to_ordered(row_src[col]);
+                    if (key > prefix) {
+                        row_dst[atomicAdd(&s_append, 1)] = col;
+                    } else if (key == prefix) {
+                        ++my_ties;
+                    }
+                }
+                atomicAdd(&warp_ties[warp], my_ties);
+                __syncthreads();
+
+                int pos = 0;
+                for (int w = 0; w < warp; ++w) {
+                    pos += warp_ties[w];
+                }
+                // the tile loop keeps every lane of the warp together for the ballot
+                for (int tile = warp * chunk; tile < w_end && pos < desired; tile += WARP) {
+                    const int  col    = tile + lane;
+                    const bool is_tie = col < w_end && top_k_float_to_ordered(row_src[col]) == prefix;
+                    const ggml_cuda_thread_mask_t ties = ggml_cuda_ballot(is_tie);
+                    const int rank = pos + ggml_cuda_popc(ties & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+                    if (is_tie && rank < desired) {
+                        row_dst[above + rank] = col;
+                    }
+                    pos += ggml_cuda_popc(ties);
+                }
+                break;
+            }
+
+            // pass - collect the buckets above the boundary straight into the output and the
+            // boundary bucket into shared memory, then select the exact top k of the bucket
+
+            if (tid == 0) {
+                s_append = 0;
+                s_ties   = 0;
+            }
+            __syncthreads();
+
+            for (int base = 0; base < ncols; base += BLOCK_SIZE * ITEMS_PER_THREAD) {
+#pragma unroll
+                for (int it = 0; it < ITEMS_PER_THREAD; ++it) {
+                    const int col = base + it * BLOCK_SIZE + tid;
+                    if (col < ncols) {
+                        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+                        const uint32_t rel = key >> shift;
+                        if (rel > bucket) {
+                            row_dst[atomicAdd(&s_append, 1)] = col;
+                        } else if (rel == bucket) {
+                            const int pos = atomicAdd(&s_ties, 1);
+                            if (pos < CAP) {
+                                cand_key[pos] = key;
+                                cand_col[pos] = col;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            int n_pad = 1;
+            while (n_pad < count) {
+                n_pad <<= 1;
+            }
+            for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
+                if (i >= count) {
+                    cand_key[i] = 0;
+                    cand_col[i] = 0;
+                }
+            }
+            __syncthreads();
+
+            // bitonic sort of the bucket, descending by key and ascending by column
+            for (int size = 2; size <= n_pad; size <<= 1) {
+                for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                    for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
+                        const int l = i ^ stride;
+                        if (l > i) {
+                            const uint64_t a = ((uint64_t) cand_key[i] << 32) | (uint32_t) (cand_col[i] ^ 0xFFFFFFFFu);
+                            const uint64_t b = ((uint64_t) cand_key[l] << 32) | (uint32_t) (cand_col[l] ^ 0xFFFFFFFFu);
+                            const bool up = (i & size) != 0;
+                            if (up ? (a > b) : (a < b)) {
+                                const uint32_t key = cand_key[i];
+                                cand_key[i] = cand_key[l];
+                                cand_key[l] = key;
+                                const int col = cand_col[i];
+                                cand_col[i] = cand_col[l];
+                                cand_col[l] = col;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+
+            for (int i = tid; i < desired; i += BLOCK_SIZE) {
+                row_dst[above + i] = cand_col[i];
+            }
+            break;
+        }
+        __syncthreads();
+    }
+}
+
+static bool top_k_hist_cuda(
+        const float * src, int * dst, int ncols, int64_t nrows, int64_t k, cudaStream_t stream) {
+    if (ncols < 4096 || k < 1 || k > ncols) {
+        return false;
+    }
+
+    const int device = ggml_cuda_get_device();
+    if (ggml_cuda_info().devices[device].smpb < TOPK_HIST_SMEM) {
+        return false;
+    }
+
+    // one block per row: it needs enough rows to fill the device, below that the radix path with its
+    // many blocks per row keeps more memory requests in flight even though it reads the row 5 times
+    if (nrows * 5 < (int64_t) ggml_cuda_info().devices[device].nsm * 2) {
+        return false;
+    }
+
+    const int grid_size = (int) std::min<int64_t>(nrows, 65535);
+    top_k_hist_cuda<TOPK_HIST_BLOCK, TOPK_HIST_ITEMS><<<grid_size, TOPK_HIST_BLOCK, 0, stream>>>(
+            src, dst, ncols, nrows, (int) k);
+    return true;
+}
+
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
@@ -1199,6 +1475,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
+        // wide rows with many rows only need two passes over the row instead of five
+        if (top_k_hist_cuda(src0_d, dst_d, ncols, nrows, k, stream)) {
+            return;
+        }
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
         return;
     }

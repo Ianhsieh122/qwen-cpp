@@ -779,7 +779,16 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     // route F16/F16 here only at deep context (>= 40K) when all Q rows fit in one Br=32 tile
     // (e.g. MTP T=2..5 on GQA-6), where our 8-warp key-split kernel beats MMA (+9% at 64K).
     // Quantized KV (Q8_0/Q4_0) avoids full-KV F16 materialization and wins across all depths & T=2..16.
-    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+    //
+    // QSA sparse selection (op_params[4] = n_kv_max > 0, mask is an F16 [n_kv, T] `sel` mask with
+    // -inf for inactive keys) changes that trade-off completely: tile_mask_hit() lets this kernel
+    // skip every Bc=64 tile that holds no active key for any of its rows, so a 160K context with
+    // 2048 active keys reads ~2K instead of 160K keys per token. That works per CTA, independent
+    // of where the active tiles are scattered, so the GQA=8 QSA verify window T=2..16 is allowed
+    // to span multiple Br=32 query tiles here.
+    const bool qsa_sparse_gqa8 = mask != nullptr && gqa_ratio == 8 && Q->ne[1] <= 16 &&
+        ggml_get_op_params_i32(dst, 4) > 0;
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && !qsa_sparse_gqa8 &&
             (Q->ne[1] * gqa_ratio > 32 || K->ne[1] < 40960)) {
         return false;
     }
@@ -805,9 +814,17 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     if (max_bias != 0.0f) {
         return false;
     }
-    if (ggml_get_op_params_i32(dst, 4) != 0) { // sparse n_kv_max
+    // Genuine safety checks: this kernel has neither an indexed-bias table nor the kv_rows
+    // indirection, and it indexes K/V by K->ne[1] only. Both variants have dedicated routes.
+    if (ggml_flash_attn_ext_has_indexed_bias(dst) || !ggml_validate_flash_attn_ext_indexed_bias(dst)) {
         return false;
     }
+    if (dst->src[5] != nullptr && dst->src[5]->type == GGML_TYPE_I32) {
+        return false;
+    }
+    // op_params[4] (the sparse n_kv_max hint) is intentionally not rejected here: this kernel
+    // consumes the mask as plain F16 bias values and discovers the active KV tiles itself via
+    // tile_mask_hit(), so a QSA `sel` mask needs no pre-compacted index list.
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->nb[0] != sizeof(half) ||
                  mask->nb[1] % sizeof(half) != 0 || mask->ne[0] < K->ne[1] || mask->ne[1] < Q->ne[1])) {
         return false;

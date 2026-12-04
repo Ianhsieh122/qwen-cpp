@@ -470,7 +470,9 @@ llama_context::llama_context(
         LLAMA_LOG_INFO("%s: cross-GPU layer-split activation compression enabled (%s)\n",
                 __func__, ggml_type_name(cparams.split_act_type));
     }
-    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN35) {
+    // QWEN4EXP shares the Qwen3.5 hybrid graph builder (llama_model_qwen35), including t_h_nextn
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP)) {
         const char * env_mtp_h_fp16 = std::getenv("LLAMA_MTP_H_FP16");
         if (env_mtp_h_fp16 != nullptr) {
             cparams.embeddings_nextn_fp16 = (std::strcmp(env_mtp_h_fp16, "0") != 0);
@@ -2106,7 +2108,9 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 }
 
 void llama_context::set_embeddings_nextn_fp16(bool value) {
-    const bool allow = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && model.arch == LLM_ARCH_QWEN35 && !cparams.embeddings_nextn_dev);
+    const bool allow = (cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+            (model.arch == LLM_ARCH_QWEN35 || model.arch == LLM_ARCH_QWEN4EXP) &&
+            !cparams.embeddings_nextn_dev);
     cparams.embeddings_nextn_fp16 = allow ? value : false;
 }
 

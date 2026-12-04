@@ -100,7 +100,14 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated>
+// the gated weights are a sigmoid gate; __expf keeps the same limits (0 for x -> -inf, 1 for x -> +inf)
+static __device__ __forceinline__ float dsv4_hc_sigmoid(const float x) {
+    return 1.0f / (1.0f + __expf(-x));
+}
+
+// vec4: four consecutive ne[0] positions per thread, requires sx0 == sw0 == sd0 == 1 and 16-byte
+// aligned base pointers and row strides (see ggml_cuda_op_dsv4_hc_pre)
+template <bool gated, bool vec4>
 static __global__ void dsv4_hc_pre_f32(
         const float * x,
         const float * weights,
@@ -118,8 +125,9 @@ static __global__ void dsv4_hc_pre_f32(
         int64_t sd1,
         float   scale) {
     ggml_cuda_pdl_lc();
-    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t nr = n_embd * n_tokens;
+    const int64_t ncols = vec4 ? n_embd/4 : n_embd;
+    const int64_t ir    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t nr    = ncols * n_tokens;
 
     if (ir >= nr) {
         return;
@@ -127,26 +135,52 @@ static __global__ void dsv4_hc_pre_f32(
 
     ggml_cuda_pdl_sync();
 
-    const int64_t i0 = ir % n_embd;
-    const int64_t it = ir / n_embd;
+    const int64_t ic = ir % ncols;
+    const int64_t it = ir / ncols;
+    const int64_t i0 = vec4 ? ic*4 : ic;
 
-    float sum = 0.0f;
-    for (int64_t ih = 0; ih < hc; ++ih) {
-        const float xv = x[i0*sx0 + ih*sx1 + it*sx2];
-        float wv;
-        if constexpr (gated) {
-            wv = 1.0f / (1.0f + expf(-weights[i0*sw0 + ih*sw1 + it*sw2]));
-        } else {
-            wv = weights[ih*sw0 + it*sw1];
+    if constexpr (vec4) {
+        float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float4 xv = *((const float4 *) (x + i0*sx0 + ih*sx1 + it*sx2));
+            float4 wv;
+            if constexpr (gated) {
+                const float4 w = *((const float4 *) (weights + i0*sw0 + ih*sw1 + it*sw2));
+                wv = make_float4(dsv4_hc_sigmoid(w.x), dsv4_hc_sigmoid(w.y),
+                                 dsv4_hc_sigmoid(w.z), dsv4_hc_sigmoid(w.w));
+            } else {
+                const float wr = weights[ih*sw0 + it*sw1];
+                wv = make_float4(wr, wr, wr, wr);
+            }
+            sum.x += xv.x * wv.x;
+            sum.y += xv.y * wv.y;
+            sum.z += xv.z * wv.z;
+            sum.w += xv.w * wv.w;
         }
-        sum += xv * wv;
-    }
 
-    dst[i0*sd0 + it*sd1] = scale * sum;
+        *((float4 *) (dst + i0*sd0 + it*sd1)) =
+            make_float4(scale*sum.x, scale*sum.y, scale*sum.z, scale*sum.w);
+    } else {
+        float sum = 0.0f;
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float xv = x[i0*sx0 + ih*sx1 + it*sx2];
+            float wv;
+            if constexpr (gated) {
+                wv = dsv4_hc_sigmoid(weights[i0*sw0 + ih*sw1 + it*sw2]);
+            } else {
+                wv = weights[ih*sw0 + it*sw1];
+            }
+            sum += xv * wv;
+        }
+
+        dst[i0*sd0 + it*sd1] = scale * sum;
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
-template <bool has_comb, bool gated>
+// vec4: four consecutive ne[0] positions per thread, requires sx0 == sr0 == sd0 == 1 and 16-byte
+// aligned base pointers and row strides (see ggml_cuda_op_dsv4_hc_post)
+template <bool has_comb, bool gated, bool vec4>
 static __global__ void dsv4_hc_post_f32(
         const float * x,
         const float * residual,
@@ -172,8 +206,9 @@ static __global__ void dsv4_hc_post_f32(
         float gate_scale_in,
         float gate_scale_out) {
     ggml_cuda_pdl_lc();
-    const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    const int64_t nr = n_embd * hc * n_tokens;
+    const int64_t ncols = vec4 ? n_embd/4 : n_embd;
+    const int64_t ir    = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t nr    = ncols * hc * n_tokens;
 
     if (ir >= nr) {
         return;
@@ -181,25 +216,49 @@ static __global__ void dsv4_hc_post_f32(
 
     ggml_cuda_pdl_sync();
 
-    const int64_t i0   = ir % n_embd;
-    const int64_t idst = (ir / n_embd) % hc;
-    const int64_t it   = ir / (n_embd * hc);
+    const int64_t ic   = ir % ncols;
+    const int64_t idst = (ir / ncols) % hc;
+    const int64_t it   = ir / (ncols * hc);
+    const int64_t i0   = vec4 ? ic*4 : ic;
 
+    // one gate value per (idst, token), shared by the four columns of a vec4 access
     float p = post[idst*sp0 + it*sp1];
     if constexpr (gated) {
-        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+        p = gate_scale_out * dsv4_hc_sigmoid(gate_scale_in * p);
     }
 
-    float sum = x[i0*sx0 + it*sx1] * p;
-    if constexpr (has_comb) {
-        for (int64_t isrc = 0; isrc < hc; ++isrc) {
-            sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
+    if constexpr (vec4) {
+        const float4 xv = *((const float4 *) (x + i0*sx0 + it*sx1));
+        float4 sum = make_float4(xv.x*p, xv.y*p, xv.z*p, xv.w*p);
+        if constexpr (has_comb) {
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                const float4 rv = *((const float4 *) (residual + i0*sr0 + isrc*sr1 + it*sr2));
+                const float  cv = comb[idst*sc0 + isrc*sc1 + it*sc2];
+                sum.x += rv.x*cv;
+                sum.y += rv.y*cv;
+                sum.z += rv.z*cv;
+                sum.w += rv.w*cv;
+            }
+        } else {
+            const float4 rv = *((const float4 *) (residual + i0*sr0 + idst*sr1 + it*sr2));
+            sum.x += rv.x;
+            sum.y += rv.y;
+            sum.z += rv.z;
+            sum.w += rv.w;
         }
+        *((float4 *) (dst + i0*sd0 + idst*sd1 + it*sd2)) = sum;
     } else {
-        sum += residual[i0*sr0 + idst*sr1 + it*sr2];
-    }
+        float sum = x[i0*sx0 + it*sx1] * p;
+        if constexpr (has_comb) {
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                sum += residual[i0*sr0 + isrc*sr1 + it*sr2] * comb[idst*sc0 + isrc*sc1 + it*sc2];
+            }
+        } else {
+            sum += residual[i0*sr0 + idst*sr1 + it*sr2];
+        }
 
-    dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
+        dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
+    }
 }
 
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -245,6 +304,15 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
+// a vec4 access needs nb[0] == sizeof(float) and 16-byte aligned base pointer and higher strides,
+// which holds for the contiguous F32 activations of n_embd % 4 == 0 (e.g. 2048, hc = 4)
+static bool dsv4_hc_vec4_ready(const ggml_tensor * t) {
+    const size_t align = 4*sizeof(float);
+    return t->nb[0] == sizeof(float) &&
+        (reinterpret_cast<uintptr_t>(t->data) % align) == 0 &&
+        t->nb[1] % align == 0 && t->nb[2] % align == 0 && t->nb[3] % align == 0;
+}
+
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
@@ -264,13 +332,19 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
+    const bool vec = n_embd > 0 && n_embd % 4 == 0 &&
+        dsv4_hc_vec4_ready(x) && dsv4_hc_vec4_ready(dst) &&
+        (!gated || dsv4_hc_vec4_ready(weights));
+
     const int block_size = 256;
-    const int64_t nr = n_embd * n_tokens;
+    const int64_t ncols = vec ? n_embd/4 : n_embd;
+    const int64_t nr    = ncols * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre_f32<true> : dsv4_hc_pre_f32<false>;
+    auto kernel = vec ? (gated ? dsv4_hc_pre_f32<true,  true> : dsv4_hc_pre_f32<false, true>)
+                      : (gated ? dsv4_hc_pre_f32<true,  false> : dsv4_hc_pre_f32<false, false>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
             n_embd, hc, n_tokens,
@@ -312,14 +386,21 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
 
+    const bool vec = n_embd > 0 && n_embd % 4 == 0 &&
+        dsv4_hc_vec4_ready(x) && dsv4_hc_vec4_ready(residual) && dsv4_hc_vec4_ready(dst);
+
     const int block_size = 256;
-    const int64_t nr = n_embd * hc * n_tokens;
+    const int64_t ncols = vec ? n_embd/4 : n_embd;
+    const int64_t nr    = ncols * hc * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = comb ? (gated ? dsv4_hc_post_f32<true,  true> : dsv4_hc_post_f32<true,  false>)
-                       : (gated ? dsv4_hc_post_f32<false, true> : dsv4_hc_post_f32<false, false>);
+    auto kernel = vec
+        ? (comb ? (gated ? dsv4_hc_post_f32<true,  true,  true> : dsv4_hc_post_f32<true,  false, true>)
+                : (gated ? dsv4_hc_post_f32<false, true,  true> : dsv4_hc_post_f32<false, false, true>))
+        : (comb ? (gated ? dsv4_hc_post_f32<true,  true,  false> : dsv4_hc_post_f32<true,  false, false>)
+                : (gated ? dsv4_hc_post_f32<false, true,  false> : dsv4_hc_post_f32<false, false, false>));
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) residual->data,
             (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float *) dst->data,

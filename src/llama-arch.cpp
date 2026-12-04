@@ -8,6 +8,7 @@
 
 static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_QWEN35,           "qwen35"           },
+    { LLM_ARCH_QWEN4EXP,         "qwen4exp"         },
     { LLM_ARCH_DFLASH,           "dflash"           },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
@@ -901,7 +902,9 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_PLE_NORM_KEY,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_PLE_NORM_QUERY,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_PLE_NORM_CONV,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
-    {LLM_TENSOR_PLE_CONV1D,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_SSM_CONV}},
+    // the qwen4exp PLE conv is a batched matmul over im2col rows, not ggml_ssm_conv, so the
+    // weight still needs the mul_mat companion-scale handling
+    {LLM_TENSOR_PLE_CONV1D,                 {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_COMPRESSOR_WKV,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_COMPRESSOR_WGATE,      {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_COMPRESSOR_APE,        {LLM_TENSOR_LAYER_REPEATING, GGML_OP_GET_ROWS}},
@@ -1302,7 +1305,7 @@ bool llm_arch_is_recurrent(const llm_arch & /*arch*/) {
 }
 
 bool llm_arch_is_hybrid(const llm_arch & arch) {
-    return arch == LLM_ARCH_QWEN35;
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP;
 }
 
 bool llm_arch_is_diffusion(const llm_arch & /*arch*/) {
@@ -1310,7 +1313,7 @@ bool llm_arch_is_diffusion(const llm_arch & /*arch*/) {
 }
 
 bool llm_arch_supports_rs_rollback(const llm_arch & arch) {
-    return arch == LLM_ARCH_QWEN35;
+    return arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP;
 }
 
 bool llm_arch_supports_mixed_batch(const llm_arch & arch) {

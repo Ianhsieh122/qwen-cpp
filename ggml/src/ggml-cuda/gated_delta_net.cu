@@ -499,7 +499,9 @@ static void ggml_cuda_op_gated_delta_net_impl(
 
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t n_chunkable = keep_rs ? (n_tokens - K) : n_tokens;
+    // the volta chunked kernel hard-codes a 128 wide q/k vector, so a mismatched head_k_dim must not reach it
     const bool use_volta_chunked = !kda && S_v == 128 && n_chunkable >= 16 &&
+        src_q->ne[0] == 128 && src_k->ne[0] == 128 &&
         volta_mma_available(cc) && ggml_cuda_gdn_volta_mma_enabled();
 
     if (!src_pend) {

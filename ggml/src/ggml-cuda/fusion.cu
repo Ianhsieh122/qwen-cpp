@@ -10,6 +10,7 @@
 #include "mmvdq.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "mm-volta-qpn.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -31,6 +32,22 @@ static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
         (mm->src[0]->type == GGML_TYPE_NVFP4 || mm->src[0]->type == GGML_TYPE_F8_E4M3);
 }
 
+// A Volta (sm_70) QPN-repacked weight buffer holds the panel layout inside the weight allocation,
+// so only the QPN GEMM kernels in mm-volta-qpn.cu can read it. Every fused MMVQ / MMQ / MMVF path
+// reads the weight bytes directly and would therefore compute garbage, which is why no fusion is
+// allowed to claim a matmul whose weight is repacked: those matmuls must reach
+// ggml_cuda_mul_mat -> QPN2/QPN8 (or its QPN-aware cuBLAS fallback) instead.
+static bool ggml_cuda_is_volta_qpn_weight(const ggml_tensor * w, int device = -1) {
+    if (w == nullptr || w->data == nullptr || w->view_src != nullptr) {
+        return false;
+    }
+    if (w->type != GGML_TYPE_NVFP4 && w->type != GGML_TYPE_F8_E4M3) {
+        return false;
+    }
+    const int dev = device >= 0 ? device : ggml_cuda_get_device();
+    return ggml_cuda_volta_qpn_is_repacked_ptr(dev, w->data);
+}
+
 static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
                                           const ggml_tensor * ffn_gate,
                                           const ggml_tensor * glu,
@@ -49,6 +66,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     GGML_ASSERT(ffn_up && ffn_gate && glu);
 
     if (!is_mul_mat && !is_mul_mat_id) {
+        return false;
+    }
+
+    if (ggml_cuda_is_volta_qpn_weight(ffn_up->src[0]) || ggml_cuda_is_volta_qpn_weight(ffn_gate->src[0])) {
         return false;
     }
 
@@ -118,6 +139,11 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
 
+    // A QPN-repacked weight must reach ggml_cuda_mul_mat, never a fused MMVF kernel.
+    if (ggml_cuda_is_volta_qpn_weight(src0) || (gate && ggml_cuda_is_volta_qpn_weight(gate->src[0]))) {
+        return false;
+    }
+
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     bool use_mul_mat_vec_f =
@@ -154,6 +180,11 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
+
+    // A QPN-repacked weight must reach ggml_cuda_mul_mat, never a fused MMVQ kernel.
+    if (ggml_cuda_is_volta_qpn_weight(src0)) {
+        return false;
+    }
 
     const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
                                    ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) &&
@@ -241,6 +272,11 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
 static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu, const int device) {
     const ggml_tensor * x_up = up->src[0];
     const ggml_tensor * y    = up->src[1];
+
+    // A QPN-repacked weight must reach ggml_cuda_mul_mat, never the fused MMQ kernel.
+    if (ggml_cuda_is_volta_qpn_weight(x_up, device) || ggml_cuda_is_volta_qpn_weight(gate->src[0], device)) {
+        return false;
+    }
 
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) ||
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
@@ -1135,6 +1171,54 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return false;
     }
 
+    // dst = y + x*sigmoid(g): the shared-expert output of qwen4exp. g has one value per row
+    // (ne[0] == 1) and broadcasts over x/y, so the intermediates do not share their shape and
+    // only the subgraph form of the check applies.
+    std::initializer_list<enum ggml_op> sigmoid_mul_add_ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+    if (is_equal(sigmoid_mul_add_ops, ops) && unary_ops.size() == 1 &&
+        unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
+        const ggml_tensor * mul     = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add     = cgraph->nodes[node_idx + 2];
+
+        if (ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+            sigmoid->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+            return false;
+        }
+
+        // the chain must actually be MUL(sigmoid(g), x) -> ADD(y, that)
+        if ((mul->src[0] != sigmoid && mul->src[1] != sigmoid) ||
+            (add->src[0] != mul && add->src[1] != mul)) {
+            return false;
+        }
+
+        const ggml_tensor * gate = sigmoid->src[0];
+        const ggml_tensor * x    = mul->src[0] == sigmoid ? mul->src[1] : mul->src[0];
+        const ggml_tensor * y    = add->src[0] == mul ? add->src[1] : add->src[0];
+
+        // the fused kernel indexes gate[i1] and reads/writes x, y, dst as flat contiguous [ne0, ne1]
+        if (add->ne[2] != 1 || add->ne[3] != 1 ||
+            gate->ne[0] != 1 || gate->ne[1] != add->ne[1] || gate->ne[2] != 1 || gate->ne[3] != 1) {
+            return false;
+        }
+
+        if (gate->type != GGML_TYPE_F32 || gate->nb[0] != sizeof(float) ||
+            x->type != GGML_TYPE_F32 || y->type != GGML_TYPE_F32 ||
+            x->nb[0] != sizeof(float) || y->nb[0] != sizeof(float)) {
+            return false;
+        }
+
+        if (!ggml_are_same_shape(x, add) || !ggml_are_same_shape(y, add) ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(y) || !ggml_is_contiguous(add)) {
+            return false;
+        }
+
+        int out_nodes[] = { node_idx + 2 };
+        return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -1180,6 +1264,17 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        // the weight may broadcast over the rows of the norm output, e.g. the 2D gamma
+        // [n_embd, hc] that the qwen4exp hyper-connection mixers apply to [n_embd, hc, n_tokens].
+        // rms_norm_f32 indexes it per row/channel/sample modulo its own extents (see norm.cu),
+        // so a 1-D gamma (ne[1] == ne[2] == ne[3] == 1) takes the exact same path.
+        if (rms_norm->ne[0] % mul_src->ne[0] != 0 ||
+            rms_norm->ne[1] % mul_src->ne[1] != 0 ||
+            rms_norm->ne[2] % mul_src->ne[2] != 0 ||
+            rms_norm->ne[3] % mul_src->ne[3] != 0) {
+            return false;
+        }
+
         if (add) {
             const ggml_tensor * add_src = add->src[0] == mul ? add->src[1] : add->src[0];
             if ((add_src->type != GGML_TYPE_F32 && add_src->type != type) || add->type != type) {
@@ -1198,6 +1293,56 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
 
         if (add && (!ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous_rows(add->src[1]))) {
+            return false;
+        }
+
+        return true;
+    }
+
+    // dst = softplus(x + b)*s: the GDN gate of qwen35/qwen4exp. b (the dt bias) and s (the -A_log
+    // decay) are per-head vectors that broadcast over the strided x, which otherwise takes three
+    // separate narrow kernels over the whole [n_heads, n_tokens, n_seqs] tensor.
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_UNARY &&
+        ops.begin()[2] == GGML_OP_MUL && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SOFTPLUS) {
+        const ggml_tensor * add_node  = cgraph->nodes[node_idx];
+        const ggml_tensor * softplus  = cgraph->nodes[node_idx+1];
+        const ggml_tensor * mul       = cgraph->nodes[node_idx+2];
+
+        if (ggml_get_unary_op(softplus) != GGML_UNARY_OP_SOFTPLUS ||
+            add_node->type != GGML_TYPE_F32 || softplus->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+            return false;
+        }
+
+        // the chain must be MUL(SOFTPLUS(ADD(x, b)), s) with ADD/SOFTPLUS/MUL all of the same shape
+        if ((softplus->src[0] != add_node && softplus->src[1] != add_node) ||
+            (mul->src[0] != softplus && mul->src[1] != softplus)) {
+            return false;
+        }
+
+        const auto is_row_vec = [](const ggml_tensor * t) {
+            return t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+        };
+
+        const ggml_tensor * x = is_row_vec(add_node->src[0]) ? add_node->src[1] : add_node->src[0];
+        const ggml_tensor * b = is_row_vec(add_node->src[0]) ? add_node->src[0] : add_node->src[1];
+        const ggml_tensor * s = mul->src[0] == softplus ? mul->src[1] : mul->src[0];
+
+        if (!is_row_vec(b) || !is_row_vec(s)) {
+            return false;
+        }
+
+        if (x->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || s->type != GGML_TYPE_F32 ||
+            x->nb[0] != sizeof(float) || b->nb[0] != sizeof(float) || s->nb[0] != sizeof(float)) {
+            return false;
+        }
+
+        // x may be an arbitrary-strided view (its rows are contiguous along ne[0] only)
+        if (!ggml_are_same_shape(x, mul) || !ggml_is_contiguous(mul) ||
+            mul->ne[0] % b->ne[0] != 0 || mul->ne[0] % s->ne[0] != 0) {
+            return false;
+        }
+
+        if (ggml_nelements(mul) > int64_t(uint32_t(-1)) || mul->ne[0]*mul->ne[1]*mul->ne[2] > int64_t(uint32_t(-1))) {
             return false;
         }
 
@@ -2548,6 +2693,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SSM_CONV, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
         ggml_cuda_op_ssm_conv(*cuda_ctx, node, /*bias_add_node=*/ nullptr, cgraph->nodes[i + 1]);
         return 1;
+    }
+
+    // shared-expert output: dst = y + x*sigmoid(g) with g one value per row
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_sigmoid_mul_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
+    // GDN gate: dst = softplus(x + dt)*ssm_a
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
+        ggml_cuda_op_add_softplus_mul(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||

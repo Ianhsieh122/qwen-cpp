@@ -27,6 +27,15 @@ static __device__ __forceinline__ float op_div(const float a, const float b) {
     return a / b;
 }
 
+// must stay bit-exact with op_softplus / op_sigmoid in unary.cu
+static __device__ __forceinline__ float op_softplus_f32(const float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+static __device__ __forceinline__ float op_sigmoid_f32(const float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
 template <float (*bin_op)(const float, const float),
           typename src0_t,
           typename src1_t,
@@ -470,6 +479,262 @@ void ggml_cuda_op_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
 void ggml_cuda_op_div(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_div>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
+}
+
+/* fused add + softplus + mul: dst = softplus(x + b)*c */
+
+// x is read with explicit strides because the GDN gate's src is a strided view of the concatenated
+// beta/alpha projection (nb[1] = 2*n_v_heads floats, only nb[0] is the element size),
+// b and c are per-column vectors that broadcast over the rows of the output
+static __global__ void k_add_softplus_mul(
+        const float * __restrict__ x,
+        const float * __restrict__ b,
+        const float * __restrict__ c,
+        float * __restrict__ dst,
+        const uint64_t s1,
+        const uint64_t s2,
+        const uint64_t s3,
+        const uint3    b_ne0,
+        const uint3    c_ne0,
+        const uint3    prod_012,
+        const uint3    prod_01,
+        const uint3    ne0,
+        const uint32_t n) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    const uint32_t i3 = fastdiv(i, prod_012);
+    const uint32_t i2 = fastdiv(i - i3*prod_012.z, prod_01);
+    const uint32_t i1 = fastdiv(i - i3*prod_012.z - i2*prod_01.z, ne0);
+    const uint32_t i0 = i - i3*prod_012.z - i2*prod_01.z - i1*ne0.z;
+
+    const uint64_t off = uint64_t(i0) + uint64_t(i1)*s1 + uint64_t(i2)*s2 + uint64_t(i3)*s3;
+
+    ggml_cuda_pdl_sync();
+    const float xv = x[off];
+    dst[i] = op_softplus_f32(xv + b[fastmodulo(i0, b_ne0)]) * c[fastmodulo(i0, c_ne0)];
+}
+
+static __global__ void k_add_softplus_mul_vec4(
+        const float * __restrict__ x,
+        const float * __restrict__ b,
+        const float * __restrict__ c,
+        float * __restrict__ dst,
+        const uint64_t s1,
+        const uint64_t s2,
+        const uint64_t s3,
+        const uint3    prod4_012,
+        const uint3    prod4_01,
+        const uint3    n4,
+        const uint32_t n) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    const uint32_t i3 = fastdiv(i, prod4_012);
+    const uint32_t i2 = fastdiv(i - i3*prod4_012.z, prod4_01);
+    const uint32_t i1 = fastdiv(i - i3*prod4_012.z - i2*prod4_01.z, n4);
+    const uint32_t i0 = i - i3*prod4_012.z - i2*prod4_01.z - i1*n4.z;
+
+    const uint64_t off = uint64_t(i0)*4 + uint64_t(i1)*s1 + uint64_t(i2)*s2 + uint64_t(i3)*s3;
+
+    ggml_cuda_pdl_sync();
+    const float4 xv = *((const float4 *) (x + off));
+    const float4 bv = *((const float4 *) (b + size_t(i0)*4));
+    const float4 cv = *((const float4 *) (c + size_t(i0)*4));
+
+    const float4 r = make_float4(
+            op_softplus_f32(xv.x + bv.x)*cv.x,
+            op_softplus_f32(xv.y + bv.y)*cv.y,
+            op_softplus_f32(xv.z + bv.z)*cv.z,
+            op_softplus_f32(xv.w + bv.w)*cv.w);
+
+    *((float4 *) (dst + size_t(i)*4)) = r;
+}
+
+void ggml_cuda_op_add_softplus_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * add_node, const ggml_tensor * unary_node, const ggml_tensor * mul_node) {
+    const ggml_tensor * dst = mul_node;
+
+    // both ADD and MUL commute, so pick the broadcast operand of each by its shape
+    const auto is_column_vec = [](const ggml_tensor * t) {
+        return t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+    };
+
+    const ggml_tensor * x = is_column_vec(add_node->src[0]) ? add_node->src[1] : add_node->src[0];
+    const ggml_tensor * b = is_column_vec(add_node->src[0]) ? add_node->src[0] : add_node->src[1];
+    const ggml_tensor * c = mul_node->src[0] == unary_node ? mul_node->src[1] : mul_node->src[0];
+
+    GGML_ASSERT(add_node->type == GGML_TYPE_F32 && unary_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_get_unary_op(unary_node) == GGML_UNARY_OP_SOFTPLUS);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
+    GGML_ASSERT(is_column_vec(b) && is_column_vec(c));
+    GGML_ASSERT(x->nb[0] == sizeof(float) && b->nb[0] == sizeof(float) && c->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_are_same_shape(x, dst));
+    GGML_ASSERT(ggml_is_contiguous(dst));
+    GGML_ASSERT(dst->ne[0] % b->ne[0] == 0 && dst->ne[0] % c->ne[0] == 0);
+
+    const int64_t ne0 = dst->ne[0];
+    const int64_t ne1 = dst->ne[1];
+    const int64_t ne2 = dst->ne[2];
+    const int64_t ne3 = dst->ne[3];
+
+    // a dim of size 1 is never indexed with its stride
+    const uint64_t s1 = ne1 == 1 ? 0 : x->nb[1]/sizeof(float);
+    const uint64_t s2 = ne2 == 1 ? 0 : x->nb[2]/sizeof(float);
+    const uint64_t s3 = ne3 == 1 ? 0 : x->nb[3]/sizeof(float);
+
+    const int64_t n = ne0*ne1*ne2*ne3;
+    GGML_ASSERT(n > 0 && n <= std::numeric_limits<uint32_t>::max());
+    GGML_ASSERT(ne0*ne1*ne2 <= std::numeric_limits<uint32_t>::max());
+
+    const int block_size = 256;
+
+    const bool vec = ne0 % 4 == 0 &&
+        b->ne[0] == ne0 && c->ne[0] == ne0 &&
+        s1 % 4 == 0 && s2 % 4 == 0 && s3 % 4 == 0 &&
+        ggml_cuda_is_aligned(x, 16) && ggml_cuda_is_aligned(b, 16) &&
+        ggml_cuda_is_aligned(c, 16) && ggml_cuda_is_aligned(dst, 16);
+
+    cudaStream_t stream = ctx.stream();
+
+    if (vec) {
+        const int64_t n4 = ne0/4;
+        const int64_t n_total = n4*ne1*ne2*ne3;
+        GGML_ASSERT(n_total <= std::numeric_limits<uint32_t>::max());
+        GGML_ASSERT(n4*ne1*ne2 <= std::numeric_limits<uint32_t>::max());
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((n_total + block_size - 1) / block_size, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params =
+            ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(k_add_softplus_mul_vec4, launch_params,
+                (const float *) x->data, (const float *) b->data, (const float *) c->data, (float *) dst->data,
+                s1, s2, s3,
+                init_fastdiv_values(n4*ne1*ne2), init_fastdiv_values(n4*ne1),
+                init_fastdiv_values(n4),
+                (uint32_t) n_total);
+    } else {
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims(((int64_t) n + block_size - 1) / block_size, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params =
+            ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(k_add_softplus_mul, launch_params,
+                (const float *) x->data, (const float *) b->data, (const float *) c->data, (float *) dst->data,
+                s1, s2, s3,
+                init_fastdiv_values(b->ne[0]), init_fastdiv_values(c->ne[0]),
+                init_fastdiv_values(ne0*ne1*ne2), init_fastdiv_values(ne0*ne1),
+                init_fastdiv_values(ne0),
+                (uint32_t) n);
+    }
+}
+
+/* fused sigmoid + mul + add: dst = y + x*sigmoid(g), g is one value per row */
+
+static __global__ void k_sigmoid_mul_add(
+        const float * __restrict__ x,
+        const float * __restrict__ y,
+        const float * __restrict__ g,
+        float * __restrict__ dst,
+        const uint3    ne0,
+        const uint32_t n) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    const uint32_t i1 = fastdiv(i, ne0);
+
+    ggml_cuda_pdl_sync();
+    const float p = op_sigmoid_f32(g[i1]);
+    dst[i] = y[i] + x[i]*p;
+}
+
+static __global__ void k_sigmoid_mul_add_vec4(
+        const float * __restrict__ x,
+        const float * __restrict__ y,
+        const float * __restrict__ g,
+        float * __restrict__ dst,
+        const uint3    n4,
+        const uint32_t n) {
+    ggml_cuda_pdl_lc();
+    const uint32_t i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= n) {
+        return;
+    }
+
+    const uint32_t i1 = fastdiv(i, n4);
+
+    ggml_cuda_pdl_sync();
+    const float p = op_sigmoid_f32(g[i1]);
+
+    const float4 xv = *((const float4 *) x + size_t(i));
+    const float4 yv = *((const float4 *) y + size_t(i));
+
+    const float4 r = make_float4(yv.x + xv.x*p, yv.y + xv.y*p, yv.z + xv.z*p, yv.w + xv.w*p);
+
+    *((float4 *) dst + size_t(i)) = r;
+}
+
+void ggml_cuda_op_sigmoid_mul_add(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * unary_node, const ggml_tensor * mul_node, const ggml_tensor * add_node) {
+    const ggml_tensor * dst = add_node;
+    const ggml_tensor * g   = unary_node->src[0];
+    const ggml_tensor * x   = mul_node->src[0] == unary_node ? mul_node->src[1] : mul_node->src[0];
+    const ggml_tensor * y   = add_node->src[0] == mul_node ? add_node->src[1] : add_node->src[0];
+
+    GGML_ASSERT(ggml_get_unary_op(unary_node) == GGML_UNARY_OP_SIGMOID);
+    GGML_ASSERT(unary_node->type == GGML_TYPE_F32 && mul_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(g->type == GGML_TYPE_F32 && g->nb[0] == sizeof(float));
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && y->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && y->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float));
+    GGML_ASSERT(ggml_are_same_shape(x, dst) && ggml_are_same_shape(y, dst));
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(y) && ggml_is_contiguous(dst));
+    GGML_ASSERT(dst->ne[2] == 1 && dst->ne[3] == 1);
+    GGML_ASSERT(g->ne[0] == 1 && g->ne[1] == dst->ne[1] && g->ne[2] == 1 && g->ne[3] == 1);
+
+    const int64_t ne0 = dst->ne[0];
+    const int64_t ne1 = dst->ne[1];
+    const int64_t n   = ne0*ne1;
+
+    GGML_ASSERT(n > 0 && n <= std::numeric_limits<uint32_t>::max());
+    GGML_ASSERT(ne0 <= std::numeric_limits<uint32_t>::max());
+
+    const int block_size = 256;
+    cudaStream_t stream  = ctx.stream();
+
+    const bool vec = ne0 % 4 == 0 &&
+        ggml_cuda_is_aligned(x, 16) && ggml_cuda_is_aligned(y, 16) && ggml_cuda_is_aligned(dst, 16);
+
+    if (vec) {
+        const int64_t n4      = ne0/4;
+        const int64_t n_total = n4*ne1;
+        GGML_ASSERT(n_total <= std::numeric_limits<uint32_t>::max());
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((n_total + block_size - 1) / block_size, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params =
+            ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(k_sigmoid_mul_add_vec4, launch_params,
+                (const float *) x->data, (const float *) y->data, (const float *) g->data, (float *) dst->data,
+                init_fastdiv_values(n4), (uint32_t) n_total);
+    } else {
+        const dim3 block_dims(block_size, 1, 1);
+        const dim3 grid_dims((n + block_size - 1) / block_size, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params =
+            ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(k_sigmoid_mul_add, launch_params,
+                (const float *) x->data, (const float *) y->data, (const float *) g->data, (float *) dst->data,
+                init_fastdiv_values(ne0), (uint32_t) n);
+    }
 }
 
 template <float (*op)(const float, const float), int n_fuse>

@@ -293,6 +293,14 @@ void ggml_cuda_mul_mat_q(
             } else if (GGML_CUDA_CC_IS_RDNA4_M(cc) || GGML_CUDA_CC_IS_RDNA4(cc)) {
                 // Upstream RDNA4 families size tiles against the average tokens per expert.
                 ncols_opt = ncols_per_expert;
+            } else if (volta_mma_available(cc)) {
+                // Volta has no fp16-MMA tile path for the regular k-quant types, so it inherits the
+                // Ampere table, which sizes MOE tiles for J=128. A tile can not span two experts and
+                // the average expert only holds T*top_k/n_experts columns (32 for T=1024, top_k=8),
+                // so J=128 runs 4x the real MACs in every tile. Size J against that average load
+                // instead (J=32 for the example above) so the tensor-core/dp4a work tracks the
+                // actual per-expert width. GGML_CUDA_MMQ_J_MAX still caps the result.
+                ncols_opt = std::max<int64_t>(1, std::min(ncols_per_expert, ncols_max));
             } else if (J_max > 0) {
                 const ggml_cuda_mmq_config config_max = ggml_cuda_mmq_get_config(src0->type, J_max, fallback, cc, prec_src1);
                 if (config_max.use_typical_moe_ncols && ncols_per_expert >= 1 &&
