@@ -150,8 +150,8 @@ jobs:
         # release: fail here rather than publish a llama-server without a UI.
         run: |
           set -euo pipefail
-          ui_h=build-linux-cuda/tools/ui/ui.h
-          ui_cpp=build-linux-cuda/tools/ui/ui.cpp
+          ui_h=build-linux-cuda/ui/apps/chat/ui.h
+          ui_cpp=build-linux-cuda/ui/apps/chat/ui.cpp
           if ! grep -q '^#define LLAMA_UI_HAS_ASSETS 1' "$ui_h"; then
             echo "::error::llama-server would ship without an embedded UI (see the UI: lines above)"
             grep -n 'LLAMA_UI_HAS_ASSETS' "$ui_h" || true
@@ -320,8 +320,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $uiH = "build-win-cuda-v100\tools\ui\ui.h"
-          $uiCpp = "build-win-cuda-v100\tools\ui\ui.cpp"
+          $uiH = "build-win-cuda-v100\ui\apps\chat\ui.h"
+          $uiCpp = "build-win-cuda-v100\ui\apps\chat\ui.cpp"
           if (-not (Select-String -Path $uiH -Pattern '^#define LLAMA_UI_HAS_ASSETS 1' -Quiet)) {
             Select-String -Path $uiH -Pattern 'LLAMA_UI_HAS_ASSETS' | Out-Host
             throw "llama-server would ship without an embedded UI (see the UI: lines above)"
