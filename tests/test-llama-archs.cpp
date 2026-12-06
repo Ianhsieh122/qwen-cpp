@@ -1072,8 +1072,23 @@ static bool mtp_sync_test_decode(llama_model * model, uint32_t n_ubatch) {
         throw std::runtime_error("failed to decode MTP batch");
     }
 
-    // MTP must finish and account for all queued tokens before returning,
-    // regardless of whether the batch required one or multiple ubatches.
+    // A single ubatch leaves the MTP draft async (only multi-ubatch decodes have to order their
+    // KV updates), so the caller synchronizes the context the way a real consumer of the draft
+    // state would before reading the perf counters.
+    const int32_t n_ubatch_i = (int32_t) n_ubatch;
+    if (n_ubatch_i >= n_tokens) {
+        llama_synchronize(ctx.get());
+        return llama_perf_context(ctx.get()).n_p_eval >= n_tokens;
+    }
+
+    // Multi-ubatch: every ubatch but the last is synchronized before the next one starts, so the
+    // counters must already account for the prior ubatches (and not for the final one).
+    if (llama_perf_context(ctx.get()).n_p_eval < n_tokens - n_ubatch_i) {
+        fprintf(stderr, "MTP prior ubatches were not synchronized before the final ubatch\n");
+        return false;
+    }
+
+    llama_synchronize(ctx.get());
     return llama_perf_context(ctx.get()).n_p_eval >= n_tokens;
 }
 
@@ -1090,11 +1105,11 @@ static int test_mtp_ubatch_sync(const size_t seed) {
     }
 
     if (!mtp_sync_test_decode(model.get(), 2)) {
-        fprintf(stderr, "MTP ubatches were not synchronized\n");
+        fprintf(stderr, "multi-ubatch MTP decode did not synchronize the prior ubatches\n");
         return 1;
     }
     if (!mtp_sync_test_decode(model.get(), 4)) {
-        fprintf(stderr, "single MTP ubatch was not synchronized\n");
+        fprintf(stderr, "single-ubatch MTP decode did not account for all tokens\n");
         return 1;
     }
 

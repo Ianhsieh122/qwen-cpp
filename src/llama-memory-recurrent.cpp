@@ -872,6 +872,15 @@ bool llama_memory_recurrent::get_can_shift() const {
 }
 
 llama_memory_i::seq_rm_capability llama_memory_recurrent::get_seq_rm_capability() const {
+    if (is_empty()) {
+        // When the layer filter kept no recurrent layers (e.g. an MTP draft context),
+        // seq_rm() only moves cell.pos back and accepts any suffix rollback without snapshots.
+        return {
+            /* .full_clear = */ true,
+            /* .arbitrary_ranges = */ true,
+            /* .suffix_rollback_tokens = */ UINT32_MAX,
+        };
+    }
     return {
         /* .full_clear = */ true,
         /* .arbitrary_ranges = */ false,

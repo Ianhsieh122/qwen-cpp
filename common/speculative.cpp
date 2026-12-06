@@ -2440,7 +2440,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
 
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
-        const ggml_fp16_t * h_tgt_f16 = llama_get_embeddings_nextn_f16(ctx_tgt);
+        // llama_get_embeddings_nextn_f16() synchronizes the target, which would defeat the async MTP
+        // decode for the staging paths that do not use it (device rows, or small batches)
+        const ggml_fp16_t * h_tgt_f16 = (!dev_rows && n_tokens >= 16) ? llama_get_embeddings_nextn_f16(ctx_tgt) : nullptr;
 
         // if kv is shared with target (e.g Gemma4), or defer-prompt skips large prompt chunks, skip catch-up decode
         const bool defer_prompt_chunk = params.mtp_defer_prompt && !is_mem_shared && n_tokens >= 32;

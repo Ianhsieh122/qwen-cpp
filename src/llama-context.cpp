@@ -3394,9 +3394,9 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         has_next_ubatch = mctx->next();
 
-        // MTP ubatches update the same KV cache and must complete in order.
-        // The final ubatch must also finish before draft state can be inspected or checkpointed.
-        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+        // Multi-ubatch MTP decodes update the same KV cache and must complete in order.
+        // Single-ubatch MTP decode stays asynchronous via ev_h_nextn_written/read (matching upstream).
+        if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && has_next_ubatch) {
             synchronize();
         }
     } while (has_next_ubatch);

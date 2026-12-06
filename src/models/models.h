@@ -283,9 +283,6 @@ struct llama_model_qwen4exp : public llama_model_base {
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(
                     ggml_tensor * input,
                             int   il);
-
-        // the lightning indexer head weights are a constant, so the QSA layers share one fill node
-        ggml_tensor * qsa_weights = nullptr; // F32 [indexer_n_head, n_tokens]
     };
 
     // MTP draft head: one QSA block after the trunk, fed by the trunk's hc-wide residual
