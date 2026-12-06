@@ -2513,7 +2513,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // kernels can read. Anything they cannot handle (T > 16, GGML_PREC_F32, batched, a scale shape
     // the epilogue does not fold, ...) goes to the QPN-aware cuBLAS path, which dequantizes the
     // panel layout first and keeps the separate weight-scale pass active.
-    if (ggml_is_contiguous(src0) && ne02 == 1 && ne03 == 1 &&
+    if ((src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) &&
+            ggml_is_contiguous(src0) && ne02 == 1 && ne03 == 1 &&
             ggml_cuda_volta_qpn_is_repacked(ctx.device, src0->data, src0->type, ne01, ne00)) {
         const ggml_tensor * w_scale = ggml_get_src_scale(dst, 0);
         if (ggml_cuda_volta_qpn_mul_mat_supported(ctx, src0, src1, dst) &&
@@ -3420,13 +3421,14 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
                     if (cuda_ctx_src->peer_stage_size[slot] < nbytes) {
                         // the previous copy through this slot must be finished before the buffer is released
                         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx_src->peer_copy_stream));
+                        cuda_ctx_src->peer_stage_done_recorded[0] = false;
+                        cuda_ctx_src->peer_stage_done_recorded[1] = false;
                         if (cuda_ctx_src->peer_stage_buf[slot] != nullptr) {
                             CUDA_CHECK(cudaFree(cuda_ctx_src->peer_stage_buf[slot]));
                             cuda_ctx_src->peer_stage_buf[slot] = nullptr;
                         }
                         CUDA_CHECK(cudaMalloc(&cuda_ctx_src->peer_stage_buf[slot], nbytes));
                         cuda_ctx_src->peer_stage_size[slot] = nbytes;
-                        cuda_ctx_src->peer_stage_done_recorded[slot] = false;
                     }
 
                     if (cuda_ctx_src->peer_stage_done_recorded[slot]) {
@@ -3474,8 +3476,11 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
 
-    if (cuda_ctx->peer_copy_stream != nullptr) {
+    if (cuda_ctx->peer_copy_stream != nullptr &&
+            (cuda_ctx->peer_stage_done_recorded[0] || cuda_ctx->peer_stage_done_recorded[1])) {
         CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->peer_copy_stream));
+        cuda_ctx->peer_stage_done_recorded[0] = false;
+        cuda_ctx->peer_stage_done_recorded[1] = false;
     }
 
     GGML_UNUSED(backend);
@@ -3559,9 +3564,17 @@ static uint64_t ggml_cuda_graph_signature(ggml_backend_cuda_context * cuda_ctx, 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         const ggml_tensor * t = cgraph->nodes[i];
         mix((uint64_t) t->op);
-        mix((uint64_t) t->ne[1]);
-        mix((uint64_t) t->ne[2]);
-        mix((uint64_t) t->ne[3]);
+        // Only token-batch-shaped compute ops contribute their batch dims to the key. KV cache,
+        // attention mask and kpool tensors grow with n_kv / n_pool at a fixed token count, so
+        // hashing their dims would evict the cached multi-shape graph on every decode step and
+        // force a full re-capture instead of an in-place cudaGraphExecUpdate. Keeping those dims
+        // out of the key preserves the per-token-count graphs (T=1/2/3 stay separate) while
+        // letting a fixed T grow n_kv/n_pool without busting the LRU entry.
+        if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID || t->op == GGML_OP_RMS_NORM) {
+            mix((uint64_t) t->ne[1]);
+            mix((uint64_t) t->ne[2]);
+            mix((uint64_t) t->ne[3]);
+        }
     }
     if (cuda_ctx != nullptr && cgraph->uid != 0) {
         cuda_ctx->cached_sig_graph = cgraph;

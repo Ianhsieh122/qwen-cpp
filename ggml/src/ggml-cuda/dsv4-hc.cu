@@ -332,7 +332,9 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
-    const bool vec = n_embd > 0 && n_embd % 4 == 0 &&
+    // At small decode n_tokens the vec4 path reduces the CTA count 4x and starves Volta SMs,
+    // so only enable it once there is enough token parallelism to keep the SMs busy.
+    const bool vec = n_tokens >= 16 && n_embd > 0 && n_embd % 4 == 0 &&
         dsv4_hc_vec4_ready(x) && dsv4_hc_vec4_ready(dst) &&
         (!gated || dsv4_hc_vec4_ready(weights));
 
@@ -386,7 +388,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
 
-    const bool vec = n_embd > 0 && n_embd % 4 == 0 &&
+    // Same as dsv4_hc_pre: skip vec4 at small decode n_tokens where the 4x lower CTA count
+    // starves the Volta SMs.
+    const bool vec = n_tokens >= 16 && n_embd > 0 && n_embd % 4 == 0 &&
         dsv4_hc_vec4_ready(x) && dsv4_hc_vec4_ready(residual) && dsv4_hc_vec4_ready(dst);
 
     const int block_size = 256;

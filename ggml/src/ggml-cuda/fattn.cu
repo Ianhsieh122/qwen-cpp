@@ -984,7 +984,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                  gqa6_vec_kv_supported && (gqa_ratio % 6 == 0 || gqa_ratio % 8 == 0)))) {
             return BEST_FATTN_KERNEL_VEC;
         }
-        if (Q->ne[1] * ncols2 < 32) {
+        // Small token batches below the 32-col Volta m8n8k4 MMA validity threshold still use the
+        // tile kernel; anything at or above it (e.g. T=3 with GQA=8 => 3*8 = 24, which is > 16)
+        // goes straight to the 32-col MMA_F16 kernel (flash_attn_ext_f16 + stream_k_fixup).
+        if (Q->ne[1] * ncols2 <= 16) {
             return tile_kernel; // On Volta tensor cores are only faster (and valid) for >= 32 cols.
         }
         return BEST_FATTN_KERNEL_MMA_F16;

@@ -596,6 +596,10 @@ static void top_k_argsort_cuda(
     }
 }
 
+// The two-stage tiled top-k is only used when CUB's DeviceTopK is unavailable. Keep it (and its
+// TOPK_* tuning macros) compiled out otherwise so MSVC/nvcc do not warn about unused statics.
+#ifndef CUB_TOP_K_AVAILABLE
+
 // Two-stage top-k for wide rows: a global top-k element has at most k-1 larger
 // elements, so at most k-1 inside its own tile and tiling cannot drop a winner.
 #define TOPK_CAND  1024   // argsort_f32_i32_cuda_bitonic's row limit
@@ -665,6 +669,13 @@ static __global__ void topk_unmap(const int * cand_idx, const int * order, int *
 static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int * dst,
                                   const int ncols, const int nrows, const int k,
                                   cudaStream_t stream) {
+    // The tiled kernel below runs an O(k) serial block reduction per output row, which is only
+    // profitable for tiny-k vocab sampling (k <= 64); wide QSA top-k (k = 256..512) must instead
+    // stay on the bitonic/nary paths, where the same reduction would dominate the whole kernel.
+    if (k > 64) {
+        return false;
+    }
+
     // Narrow rows are already handled whole by the bitonic sort below.
     const int tile   = ncols >= 65536 ? TOPK_TILE_WIDE : TOPK_TILE;
     const int ntiles = (ncols + tile - 1) / tile;
@@ -689,6 +700,8 @@ static bool ggml_cuda_top_k_tiled(ggml_cuda_pool & pool, const float * src, int 
     topk_unmap<<<nrows, TOPK_BLOCK, 0, stream>>>(cand_idx.get(), order.get(), dst, ncand, k);
     return true;
 }
+
+#endif // CUB_TOP_K_AVAILABLE
 
 #if !defined(GGML_CUDA_USE_CUB) && defined(GGML_USE_HIP)
 
@@ -1442,9 +1455,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
+    // DeviceTopK (CCCL >= 3.4.3) is faster than the two-stage tiled kernel on every shape we
+    // measured, so the tiled path is only compiled for the fallback builds.
+#ifndef CUB_TOP_K_AVAILABLE
     if (ggml_cuda_top_k_tiled(pool, src0_d, dst_d, ncols, nrows, k, stream)) {
         return;
     }
+#endif // CUB_TOP_K_AVAILABLE
 
 #if !defined(GGML_CUDA_USE_CUB) && defined(GGML_USE_HIP)
     if (top_k_use_small_kernel(ncols, nrows, k)) {

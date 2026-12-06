@@ -780,16 +780,13 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     // (e.g. MTP T=2..5 on GQA-6), where our 8-warp key-split kernel beats MMA (+9% at 64K).
     // Quantized KV (Q8_0/Q4_0) avoids full-KV F16 materialization and wins across all depths & T=2..16.
     //
-    // QSA sparse selection (op_params[4] = n_kv_max > 0, mask is an F16 [n_kv, T] `sel` mask with
-    // -inf for inactive keys) changes that trade-off completely: tile_mask_hit() lets this kernel
-    // skip every Bc=64 tile that holds no active key for any of its rows, so a 160K context with
-    // 2048 active keys reads ~2K instead of 160K keys per token. That works per CTA, independent
-    // of where the active tiles are scattered, so the GQA=8 QSA verify window T=2..16 is allowed
-    // to span multiple Br=32 query tiles here.
-    const bool qsa_sparse_gqa8 = mask != nullptr && gqa_ratio == 8 && Q->ne[1] <= 16 &&
-        ggml_get_op_params_i32(dst, 4) > 0;
-    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 && !qsa_sparse_gqa8 &&
-            (Q->ne[1] * gqa_ratio > 32 || K->ne[1] < 40960)) {
+    // Do NOT hijack F16/F16 QSA sparse selection (op_params[4] = n_kv_max > 0): tile_mask_hit()
+    // ORs across all T query rows and Bc=64 keys at 1 CTA/SM, so at deep context (e.g. 56K with
+    // 2048 active keys) nearly every 64-key tile survives and loads full dense K/V (~116 MB/layer).
+    // Leaving F16/F16 QSA to fattn.cu routes T=3..16 to Volta sparse MMA_F16 (exact index
+    // compaction via flash_attn_mask_to_sparse_indices + 2 CTAs/SM) and T=2 to per-row TILE.
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
+            (ggml_get_op_params_i32(dst, 4) > 0 || Q->ne[1] * gqa_ratio > 32 || K->ne[1] < 40960)) {
         return false;
     }
 
