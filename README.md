@@ -1,18 +1,24 @@
 # qwen-cpp
 
-**A GGUF inference engine tuned for Qwen 3.5 / 3.8 hybrids on NVIDIA Volta.**
+**A GGUF inference engine tuned for Qwen4-35B-A3B and Qwen 3.5 / 3.8, on NVIDIA Volta.**
 
-`qwen-cpp` is a performance fork of [Anbeeld's BeeLlama.cpp](https://github.com/Anbeeld/beellama.cpp), which itself tracks [ggml-org's llama.cpp](https://github.com/ggml-org/llama.cpp). The GGUF format, model loader, HTTP server and speculative-decoding runtime come from upstream. This repository adds and tunes the kernels and scheduling that matter when you run a **hybrid Gated Delta Net + GQA-6** model on hardware upstream does not specialise for:
+`qwen-cpp` is a performance fork of [Anbeeld's BeeLlama.cpp](https://github.com/Anbeeld/beellama.cpp), which itself tracks [ggml-org's llama.cpp](https://github.com/ggml-org/llama.cpp). The GGUF format, model loader, HTTP server and speculative-decoding runtime come from upstream; this repository adds and tunes the kernels and scheduling that matter when you run these models on hardware upstream does not specialise for.
 
-| Target | What this fork does about it |
-| :--- | :--- |
-| **NVIDIA Volta** (`sm_70`, Tesla V100) | Tensor-Core Gated Delta Net prefill, `D=256` GQA-6 FlashAttention, `prmt`/`lop3` K-quant dequantisation, `sm_70` small-T attention and MMA routing |
-| **Multi-GPU over slow PCIe** | `--split-act-type` compressed cross-GPU activations, a 2-copy pipeline scheduler, opt-in P2P |
-| **Heterogeneous drafts** | MTP / DFlash drafter on a separate GPU with FP16 hidden-state staging instead of per-token PCIe copies |
+## What this fork is for
+
+| Model | Shape | What `qwen-cpp` adds |
+| :--- | :--- | :--- |
+| **Qwen4-35B-A3B** (`qwen4exp`) | 35B total, ~3B active Mixture-of-Experts: Gated Delta Net hybrid trunk, hyper-connections, QSA sparse attention with a lightning indexer, PLE n-gram embeddings, shared MTP sidecars | Volta QPN NVFP4/FP8 and `m8n8k4` Tensor-Core MoE matmuls with `ncols_per_expert` J-tiling, `sm_70` QSA sparse FlashAttention, key-stationary pipeline lightning indexer, two-pass coarse-histogram top-k, hyper-connection and MoE fusions, plus host-RAM expert placement for the 35B weight set. **Ships in `v0.1.4`.** |
+| **Qwen 3.5 / 3.8 27B** (`qwen35`, `qwen38`; aliases `qwen3.5`, `qwen3.8`) | Dense hybrid Gated Delta Net + GQA-6 (`D=256`) full attention | Tensor-Core GDN prefill, `D=256` GQA-6 FlashAttention for `F16`/`Q8_0`/`Q4_0` KV, `prmt`/`lop3` K-quant dequantisation, `sm_70` small-T attention and MMA routing. This is the configuration the published benchmark tables measure. |
+
+Hardware it is tuned for: **Volta (`sm_70`, Tesla V100) first**, multi-GPU rigs joined by PCIe 2.0/3.0, and a dedicated secondary GPU for MTP / DFlash drafts. On other GPUs and backends you get upstream's kernels.
+
+Why Qwen4-35B-A3B is the recommended starting point: only ~3B parameters are active per token, so each decode step touches a fraction of the weights a dense 27B must read, and the fork carries Volta-specific kernels for every stage that model stresses — its sparse attention, indexer, MoE matmuls and NVFP4/FP8 weights.
 
 | | |
 | :--- | :--- |
 | **Latest release** | [`v0.1.4`](https://github.com/Ianhsieh122/qwen-cpp/releases/latest) — prebuilt Windows + Ubuntu binaries, CUDA 12.9, `sm_70` + `sm_86`, with `SHA256SUMS.txt` |
+| **Models** | **Qwen4-35B-A3B** (`qwen4exp`) and **Qwen 3.5 / 3.8 27B** (`qwen35`, `qwen38`) |
 | **Code state described** | `415f8723f` (2026-12-06), two commits past the `v0.1.4` tag |
 | **Engine base** | BeeLlama.cpp `v0.5.1` (merges llama.cpp master `918fe468d`) |
 | **License** | MIT |
@@ -33,10 +39,10 @@ Three commands if you already have a CUDA 12.9 machine and a GGUF model.
 # 2. Confirm the build sees your GPUs (CUDA0, CUDA1, ...).
 .\llama-bench.exe --list-devices
 
-# 3. Serve an OpenAI-compatible API on http://127.0.0.1:8080
-.\llama-server.exe -m Qwen3.8-27B-UD-Q4_K_XL.gguf `
-  -ngl 99 -c 32768 -b 4096 -ub 1024 `
-  -fa on -ctk q8_0 -ctv q8_0 `
+# 3. Serve Qwen4-35B-A3B (MoE) on http://127.0.0.1:8080
+.\llama-server.exe -m Qwen4-35B-A3B-Q4_K_M.gguf `
+  -ngl 99 -ncmoe 16 -c 32768 -b 4096 -ub 1024 `
+  -fa on -ctk q8_0 -ctv q8_0 --jinja `
   --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
@@ -47,7 +53,7 @@ curl http://127.0.0.1:8080/health
 curl http://127.0.0.1:8080/v1/models
 ```
 
-If you are on a **2× V100 PCIe rig**, or you want an **MTP drafter on a third GPU**, jump straight to [Run the server](#run-the-server) — those profiles need extra flags to be fast.
+If you are on a **2× V100 PCIe rig**, want the **MTP drafter on a third GPU**, or want to serve the **Qwen 3.5 / 3.8 27B** instead, go to [Run the server](#run-the-server) — those profiles need extra flags to be fast.
 
 ---
 
@@ -56,7 +62,7 @@ If you are on a **2× V100 PCIe rig**, or you want an **MTP drafter on a third G
 ### Hardware
 
 - **NVIDIA GPU, compute capability 7.0 or newer.** Volta (`sm_70`, V100) is the primary tuning target; Ampere (`sm_86`, RTX 30xx) is also compiled by the release scripts. Newer architectures build fine but run upstream's kernels — the `sm_70` specialisations only apply to Volta.
-- **VRAM.** Budget weights plus KV cache. The reference rig for every benchmark below is 2× Tesla V100-SXM2-16GB carrying a 27B `Q4_K_XL` target (16.34 GiB of weights) at 64K context with `q8_0` KV; KV size scales with context length and shrinks 2×–4× with `q8_0`/`q4_0` and further with `kvarn*`.
+- **VRAM.** Budget weights plus KV cache. The reference rig for the published benchmark tables is 2× Tesla V100-SXM2-16GB carrying a 27B `Q4_K_XL` target (16.34 GiB of weights) at 64K context with `q8_0` KV; KV size scales with context length and shrinks 2×–4× with `q8_0`/`q4_0` and further with `kvarn*`. For Qwen4-35B-A3B, VRAM is a throughput knob rather than a hard gate — expert weights can live in host RAM (`-ncmoe`, `-cmoe`) while the trunk stays on the GPUs.
 - No NVLink is required. Mixed, NVLink-free topologies are the design point.
 
 ### Software
@@ -67,14 +73,16 @@ If you are on a **2× V100 PCIe rig**, or you want an **MTP drafter on a third G
 
 ### Models
 
-You need a GGUF target model, and optionally a matching draft GGUF for speculative decoding:
+You need a GGUF target model, and optionally a matching draft GGUF for speculative decoding.
 
-| Role | Example file | Size | Notes |
-| :--- | :--- | ---: | :--- |
-| Target | `Qwen3.8-27B-UD-Q4_K_XL.gguf` | 16.34 GiB | Hybrid GDN + GQA-6 (`D=256`) full attention, 27.32B params |
-| MTP draft | `mtp-Qwen3.8-27B-Q4_0.gguf` | 1.28 GiB | Required only for `--spec-type draft-mtp` |
+| Model | Target file | Weights | Draft | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Qwen4-35B-A3B** (`qwen4exp`) | `Qwen4-35B-A3B-*.gguf` | roughly 20 GB at 4-bit, 24 GB at 5-bit | shared MTP sidecar or standalone `*-mtp.gguf` | MoE: expert weights can sit in host RAM, so VRAM is not a hard floor. On Volta prefer `Q5_K`, `Q6_K`, `IQ4_XS`, or NVFP4/FP8 — those are the formats with Tensor-Core paths. |
+| **Qwen 3.5 / 3.8 27B** | `Qwen3.8-27B-UD-Q4_K_XL.gguf` | 16.34 GiB | `mtp-Qwen3.8-27B-Q4_0.gguf` (1.28 GiB) | Dense hybrid GDN + GQA-6 (`D=256`), 27.32B params. The benchmarked configuration. |
 
 Community GGUF builds are published on [Hugging Face](https://huggingface.co/models?search=Qwen3.8+GGUF); pick a quantisation that fits your VRAM and use the matching draft file from the same publisher. Keep file names as-is — the launch commands below reference them.
+
+Qwen4-35B-A3B's chat template ships with the repo as `models/templates/Qwen4-35B-A3B.jinja`. Start the server with `--jinja` so it is used instead of the generic fallback, or point `--chat-template-file` at it explicitly.
 
 ---
 
@@ -145,7 +153,52 @@ Runtime environment variables you may care about: `GGML_CUDA_P2P` (opt-in peer-t
 
 ## Run the server
 
-### A. Single GPU
+### Qwen4-35B-A3B (MoE)
+
+The recommended model for this engine: 35B of experts with roughly 3B active per token, a Gated Delta Net trunk, QSA sparse attention, a lightning indexer and PLE n-gram embeddings. On a 2× V100 rig:
+
+```bash
+llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf \
+  --device CUDA0,CUDA1 --split-mode layer --main-gpu 0 --tensor-split 1,1 \
+  --split-act-type q8_0 --backend-sampling --jinja -ngl 99 \
+  -c 65536 -b 8192 -ub 1024 -fa on -ctk q8_0 -ctv q8_0 \
+  --host 0.0.0.0 --port 8080
+```
+
+`--jinja` selects the shipped `Qwen4-35B-A3B` chat template. Unlike a dense model, running out of VRAM is not a reason to shrink context first — move expert weights to host RAM and let the GPUs keep the trunk and attention:
+
+```bash
+# Experts of the first 16 layers in host RAM, plus a 1 GiB GPU-side expert cache
+llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf \
+  --device CUDA0,CUDA1 --split-mode layer --main-gpu 0 --tensor-split 1,1 \
+  --split-act-type q8_0 --backend-sampling --jinja -ngl 99 \
+  -c 65536 -b 8192 -ub 1024 -fa on -ctk q8_0 -ctv q8_0 \
+  -ncmoe 16 --moe-cache-mib 1024 \
+  --host 0.0.0.0 --port 8080
+
+# Or park every expert in host RAM: `-cmoe` instead of `-ncmoe 16`
+```
+
+With an MTP sidecar the drafter is a single QSA block that borrows the target's embedding and output projection, so it is small enough to sit on a third card:
+
+```bash
+llama-server -m Qwen4-35B-A3B-Q4_K_M.gguf \
+  --device CUDA0,CUDA1 --split-mode layer --main-gpu 0 --tensor-split 1,1 \
+  --split-act-type q8_0 --backend-sampling --jinja -ngl 99 \
+  -c 65536 -b 8192 -ub 1024 -fa on -ctk q8_0 -ctv q8_0 -ncmoe 16 \
+  --model-draft Qwen4-35B-A3B-mtp.gguf \
+  --spec-type draft-mtp --spec-draft-device CUDA2 --spec-draft-ngl 99 \
+  --spec-draft-n-max 3 --spec-draft-backend-sampling \
+  --host 0.0.0.0 --port 8080
+```
+
+Drop `--spec-draft-device CUDA2` on a two-GPU machine to keep the drafter on the same devices as the target.
+
+If your checkpoint ships its PLE embeddings as a separate GGUF shard, attach it with `--ple <shard.gguf>` (an alias of `--shard`, repeatable). Shard paths may live anywhere, including on a different drive, so the embedding table does not have to share a disk with the trunk.
+
+### Qwen 3.5 and 3.8 27B
+
+#### A. Single GPU
 
 Smallest working server: OpenAI-compatible API plus the built-in Web UI on `http://127.0.0.1:8080`.
 
@@ -156,7 +209,7 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
   --backend-sampling --host 127.0.0.1 --port 8080
 ```
 
-### B. Two V100s over PCIe
+#### B. Two V100s over PCIe
 
 `--split-act-type q8_0` compresses the residual activations that cross the GPU boundary, which is the whole point on a PCIe 2.0/3.0 link. Without it, prefill stalls on transfers.
 
@@ -184,7 +237,7 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
 
 `--tensor-split 1.05,1` is what fits the 27B `Q4_K_XL` weights across two 16 GB cards with room for KV. Adjust the ratio if your model or context size differs — `llama-server` prints per-device VRAM on startup.
 
-### C. Target plus dedicated MTP draft GPU
+#### C. Target plus dedicated MTP draft GPU
 
 Target model stays on `CUDA0,CUDA1`; the lightweight MTP drafter goes on `CUDA2` (e.g. RTX 3070) and never touches V100 VRAM:
 
@@ -201,7 +254,7 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
 
 The draft micro-batch (`--spec-draft-ubatch-size` / `-ubd`) is independent of the target's `-ub`, so you can size it for the small GPU. `--spec-draft-window`, `--spec-mtp-defer-prompt` and `--spec-mtp-context-lookup` are further MTP knobs.
 
-### D. Ultra-long context: KVarN plus precision tail
+#### D. Ultra-long context: KVarN plus precision tail
 
 Keep the bulk of the KV cache compressed but the most recent tokens at full precision — they are merged in a single FlashAttention softmax, so there is no separate tail pass:
 
@@ -222,12 +275,14 @@ Point **Open WebUI**, **Continue**, **Cline**, **Cursor** or the OpenAI SDK at `
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "qwen3.8-27b",
+    "model": "qwen4-35b-a3b",
     "messages": [{"role": "user", "content": "Explain warp-level reductions in CUDA in 3 bullet points."}],
     "temperature": 0.2,
     "max_tokens": 256
   }'
 ```
+
+The `model` field is free-form — a server with one model loaded answers whatever name you send; pass `-a`/`--alias` to fix it.
 
 Prompt caching is transactional and on by default — pass `--no-cache-prompt` for clean benchmark runs, and raise `-c` for long agent sessions. The realtime reasoning-control endpoint `POST /v1/chat/completions/control` is documented in [tools/server/README.md](tools/server/README.md).
 
@@ -237,6 +292,10 @@ Prompt caching is transactional and on by default — pass `--no-cache-prompt` f
 
 | Flag | Recommended value | Why |
 | :--- | :--- | :--- |
+| `--jinja` | *(flag)* | Enables the shipped Qwen4-35B-A3B chat template instead of the generic fallback. |
+| `-ncmoe` / `-cmoe` | `-ncmoe 16`, or `-cmoe` for all | Puts MoE expert weights (first N layers, or every layer) in host RAM — the lever that makes a 35B MoE fit without shrinking context. |
+| `--moe-cache-mib` | `1024`–`2048` | Keeps a GPU-side cache of the CPU-resident experts; split across GPUs like `-ts`. |
+| `--ple` / `--shard` | `<shard.gguf>` | Attaches extra GGUF shards (the Qwen4/Qwen3.5 PLE embedding tables); repeatable, and paths may sit on another drive. |
 | `--split-act-type` | `q8_0` | Compresses cross-GPU residual activations (~3.8× smaller) on PCIe 2.0/3.0. Measured **+13.2%** server prefill on a PCIe 2.0 x1 link. Allowed: `none, f32, f16, bf16, q8_0`. |
 | `-ctk` / `-ctv` | `q8_0` or `q4_0` | Cuts KV VRAM 2×–4× **and** speeds up 64K decode on Qwen 3.5/3.8 (`D=256`, GQA-6). |
 | `-ctk` / `-ctv` | `kvarn2` … `kvarn8` | Variance-normalised KV quantisation; combine with `--kv-tail-tokens` for the last tokens at full precision. |
@@ -259,6 +318,15 @@ All numbers below were measured on one rig, with one model, against official `gg
 - **Comparison:** `qwen-cpp` `235aaeca5` vs official prebuilt `llama.cpp` `b12721` (`79c69f4b0`)
 
 > **Provenance.** These tables were measured at `235aaeca5`. Every optimisation listed in [What changed](#what-changed) landed **after** that commit and is **not** included in these numbers. Re-run the commands at the bottom of this section on your own hardware before quoting any figure — accelerator performance on one rig does not transfer.
+
+> **Qwen4-35B-A3B is not in these tables yet.** They measure the 27B dense model. Qwen4's Volta kernels shipped in `v0.1.4` and have not been published as a side-by-side comparison, so no speedup is claimed for it — the command to produce one is the same `llama-bench` line pointed at the Qwen4 GGUF:
+>
+> ```bash
+> llama-bench -m Qwen4-35B-A3B-Q4_K_M.gguf -sm layer -ts 1/1 -ngl 99 -fa 1 -b 8192 -ub 1024 \
+>   -ncmoe 16 -ctk q8_0 -ctv q8_0 -p 512,2048,4096,8192 -n 0 -r 3
+> llama-bench -m Qwen4-35B-A3B-Q4_K_M.gguf -sm layer -ts 1/1 -ngl 99 -fa 1 -b 8192 -ub 1024 \
+>   -ncmoe 16 -ctk q8_0 -ctv q8_0 -p 0 -n 64 -d 0,8192,32768,65536 -r 3
+> ```
 
 ### Headline highlights
 
@@ -355,31 +423,28 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf --device CUDA0,CUDA1 --split-mode la
 
 | Version | Tagged commit | Headline |
 | :--- | :--- | :--- |
-| [`v0.1.4`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.4) | `1cac971ea` | Release pipeline verifies the generated Web UI assets before packaging |
-| [`v0.1.3`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.3) | `5dde3b417` | Correctness pass: duplicate `out_ids` gather removed, `pp_final` reserve scoped, guarded `qwen4exp` test |
+| [`v0.1.4`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.4) | `1cac971ea` | **Qwen4-35B-A3B support lands.** `qwen4exp` model graph, tokenizer, parser and chat template restored, with Volta QPN NVFP4/FP8 and `m8n8k4` Tensor-Core MoE matmuls, `sm_70` QSA sparse FlashAttention, key-stationary lightning indexer, two-pass coarse-histogram top-k, hyper-connection and MoE fusions, and a BF16 → FP16 cuBLAS path. Packaging additionally verifies generated Web UI assets. |
+| [`v0.1.3`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.3) | `5dde3b417` | Volta decode pass: MMVQ batch crossover raised to 7 for `Q4_K`/`Q5_K`, multi-shape CUDA graph cache (24-graph LRU), shared `Q8_1` MMVQ cache, GDN barrier/solve work and a small-T attention active-flag race fix. Plus the qwen35 correctness pass (duplicate `out_ids` gather removed, `pp_final` reserve scoped). |
 | [`v0.1.2`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.2) | `8049ce9e8` | Linux CUDA bundle is actually published (previously built and discarded) |
 | [`v0.1.1`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.1) | `9e7b17ce6` | Volta small-T `D=256` FlashAttention for `F16`/`Q8_0`/`Q4_0` KV; fused `RMS_NORM + MUL + IMROPE`; MTP window/defer/context-lookup flags |
 | [`v0.1.0`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.0) | `fee51500c` | First fork release: Volta GDN Tensor Cores, GQA-6 vector decode, `--split-act-type`, MTP hidden-state staging |
 
-**On `main` since `v0.1.4`** (unreleased at the time of writing):
+**On `main` since `v0.1.4`** — two commits, neither released yet:
 
-- **Volta small-batch decode:** `<=8`-column softmax and row-reduction kernels, `concat` `nb[3]` and `getrows` stride fixes, `fattn-mma-f16` `nbatch_combine` 128 → 64 for the 256/256 T=32 config (keeps two blocks per SM on V100), and GQA routed to `MMA_F16` when query tokens × GQA exceeds 16.
-- **MMVQ and graphs:** Volta MMVQ batch crossover raised to 7 for `Q4_K`/`Q5_K`, shared `Q8_1` MMVQ cache, `Q6_K` multi-`vdr2` fix, multi-shape CUDA graph cache (24-graph LRU).
-- **MTP scheduling:** single-ubatch MTP draft decode stays asynchronous; `llama_get_embeddings_nextn_f16()` skipped on device-row and small-batch staging paths that do not need it; recurrence-aware rollback lets an MTP draft context rewind without snapshots.
-- **Qwen4-35B-A3B (`qwen4exp`):** model graph and tokenizer restored, Volta `m8n8k4` FP16 Tensor-Core MMQ for `Q5_K`/`Q6_K`/`IQ4_XS`, MoE `ncols_per_expert` J-tiling, QSA sparse FlashAttention on `sm_70`, key-stationary pipeline lightning-indexer, BF16 → FP16 cuBLAS path, GDN `ADD → SOFTPLUS → MUL` and MoE `SIGMOID → MUL → ADD` fusions, NVFP4/FP8 QPN kernels. Still **experimental**.
-- **Correctness:** QSA sparse selection no longer degrades to dense KV reads at depth, active-flag race fixed in small-T attention, `dsv4-hc` vector path gated to batches where it does not starve the SMs.
+- **Volta decode overhead:** `<=8`-column softmax, `sumrows` and `reduce_rows` kernels; `concat` `nb[3]` and `getrows` stride fixes; a `top-k` compile cap; `fattn-mma-f16` `nbatch_combine` 128 → 64 for the 256/256 T=32 config (keeps two blocks per SM on V100); and only token-batch dimensions hashed into the compute-op graph-cache key.
+- **Sparse attention:** QSA routing no longer hijacks `F16`/`F16` sparse selection — that path previously degraded deep-context sparse decode into dense KV reads. GQA moves to `MMA_F16` when query tokens × GQA exceeds 16.
+- **MTP scheduling:** single-ubatch MTP draft decode stays asynchronous; `llama_get_embeddings_nextn_f16()` is skipped on device-row and small-batch staging paths that do not use it; recurrence-aware rollback lets an MTP draft context rewind without snapshots.
+- **Qwen4-35B-A3B MTP:** trunk residual normalised with one RMS over the whole `hc*n_embd` width, `eh_proj` as a single `[2*n_embd, hc*n_tokens]` matmul, and the constant lightning-indexer weight fill built per QSA layer instead of one shared node copied across backends.
 
-Neither the sm_70 paths nor the Qwen4 surface are benchmarked in this README yet; the tables above predate them.
+The 27B benchmark tables above predate all of this, and Qwen4-35B-A3B has no published table yet.
 
 ---
 
-## Supported models and formats
+## Formats, KV cache and speculative types
 
-| Architecture (`general.architecture`) | Models | Status |
-| :--- | :--- | :--- |
-| `qwen35`, `qwen38` (aliases `qwen3.5`, `qwen3.8`) | Qwen 3.5 / 3.8 27B — hybrid GDN + GQA-6 (`D=256`) | **Primary target**, benchmarked |
-| `qwen4exp` | Qwen4-35B-A3B (MoE) | Experimental: builds and runs, not yet benchmarked here |
-| everything else in llama.cpp | any other supported arch | Runs as upstream — no fork-specific tuning |
+Architecture strings the loader accepts for the two tuned families: `qwen4exp` (Qwen4-35B-A3B) and `qwen35` / `qwen38` (Qwen 3.5 / 3.8, also spelled `qwen3.5`, `qwen3.8`). Every other llama.cpp architecture loads and runs as upstream, without fork-specific tuning.
+
+Weight formats with Volta paths: `Q5_K`, `Q6_K` and `IQ4_XS` reach the `m8n8k4` Tensor-Core MMQ kernels; NVFP4 and FP8 (including block-scaled FP8 checkpoints) go through the QPN kernels. Plain `Q4_K`/`Q8_0` weights run the standard CUDA paths.
 
 KV cache types accepted by `-ctk`/`-ctv`: `f32`, `f16`, `bf16`, `f8_e4m3`, `q8_0`, `q4_0`, `q4_1`, `iq4_nl`, `q5_0`, `q5_1`, `q6_0`, `q6_1`, `q3_0`, `q3_1`, `q2_0`, `q2_1`, plus the KVarN types `kvarn2`, `kvarn3`, `kvarn4`, `kvarn5`, `kvarn6`, `kvarn8`.
 
@@ -418,8 +483,10 @@ The two inference harnesses default to the author's paths — always pass `-m`, 
 
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
-| `Unsupported cache type: <name>` | Typo, or a cache type this build does not know | Use a name from [Supported models and formats](#supported-models-and-formats). |
+| `Unsupported cache type: <name>` | Typo, or a cache type this build does not know | Use a name from [Formats, KV cache and speculative types](#formats-kv-cache-and-speculative-types). |
 | `kvarn*` KV types fail when the context is created | Built with `-DGGML_CUDA_KVARN=OFF`, or a backend with no KVarN path | Rebuild with KVarN enabled (the default) on CUDA or Vulkan, or fall back to `q8_0`/`q4_0`. |
+| Qwen4-35B-A3B answers in the wrong chat format | Server started without `--jinja`, so the generic fallback template is used | Add `--jinja`, or point `--chat-template-file` at `models/templates/Qwen4-35B-A3B.jinja`. |
+| The 35B MoE target does not fit in VRAM | All experts resident on the GPUs | Move experts to host RAM with `-ncmoe N` (first N layers) or `-cmoe` (all), and add `--moe-cache-mib 1024` to keep hot experts on the GPU. |
 | `invalid --split-act-type value` | Typo | Allowed values: `none`, `f32`, `f16`, `bf16`, `q8_0`. |
 | Out of memory while loading | Too many layers, too much context, or `f16` KV at 64K+ | Lower `-ngl` or `-c`; switch `-ctk`/`-ctv` to `q8_0`/`q4_0`; check the per-device VRAM table the server prints. |
 | Prefill crawls on 2 GPUs | Cross-GPU activation traffic | Add `--split-act-type q8_0`, use `--split-mode layer` with an explicit `-ts`. |
@@ -438,12 +505,18 @@ Where the fork's own code lives, if you want to read or patch a hot path:
 | Path | Role |
 | :--- | :--- |
 | `ggml/src/ggml-cuda/fattn-sm70-small-t.cu` / `.cuh` | Volta `m8n8k4` small-T attention consuming `F16`/`Q8_0`/`Q4_0` KV directly |
+| `ggml/src/ggml-cuda/mm-volta-qpn.cu` / `.cuh` | Volta QPN NVFP4/FP8 matmul kernels for Qwen4 weights |
+| `ggml/src/ggml-cuda/lightning-indexer.cu`, `top-k.cu` | Qwen4 sparse-attention indexer and the two-pass coarse-histogram top-k |
+| `ggml/src/ggml-cuda/dsv4-hc.cu`, `fusion.cu` | Hyper-connection handling plus GDN and MoE activation fusions |
 | `ggml/src/ggml-cuda/fattn-kvarn-dispatch.cu`, `kvarn.cu` | KVarN storage, materialisation and direct attention dispatch |
 | `ggml/src/ggml-cuda/mmvq.cu`, `dequantize.cuh` | Multi-column MMVQ and `prmt`/`lop3` K-quant dequantisation |
-| `ggml/src/ggml-cuda/softmax.cu`, `sumrows.cu`, `concat.cu`, `getrows.cu`, `top-k.cu`, `rope.cu` | Volta decode-overhead trims and fused norm/rope |
-| `src/models/qwen35.cpp`, `src/models/qwen4exp.cpp` | Qwen 3.5/3.8 and Qwen4 graph construction, fusion ordering |
+| `ggml/src/ggml-cuda/softmax.cu`, `sumrows.cu`, `concat.cu`, `getrows.cu`, `rope.cu` | Volta decode-overhead trims and fused norm/rope |
+| `src/models/qwen4exp.cpp`, `src/models/qwen35.cpp` | Qwen4-35B-A3B and Qwen 3.5/3.8 graph construction, fusion ordering |
+| `models/templates/Qwen4-35B-A3B.jinja` | The Qwen4-35B-A3B chat template used by `--jinja` |
+| `conversion/qwen4exp.py` | Qwen4 checkpoint conversion, including MTP sidecar export |
 | `src/llama-kvarn.cpp` | KVarN descriptors, presets and validation |
 | `tools/server/server-loop-guard.cpp`, `server-adaptive-dm.h` | Reasoning-loop detection, profit-only adaptive draft controller |
+| `tests/test-volta-qpn.cpp`, `tests/test-qwen4exp-*.py` | QPN kernel tests and Qwen4 QSA/MTP conversion regressions |
 | `scripts/build-win-cuda-v100.ps1` | The Windows `sm_70;86` build and packaging script |
 
 `docs/` covers the inherited engine surface: `beellama-features.md`, `beellama-args.md`, `preset.md`, `speculative.md`, `multi-gpu.md`.
@@ -458,7 +531,7 @@ What this repository is, stated plainly so nobody has to guess:
 - **CUDA on Volta is the tuned path.** CPU, Vulkan, Metal and SYCL come from upstream unchanged; they are not performance-tuned here and are not in the benchmark tables.
 - **Prebuilt binaries cover `sm_70` + `sm_86`, Windows and Ubuntu x64, CUDA 12.9 only.** Anything else builds from source.
 - **Numbers are single-rig measurements.** One model, one quant, one commit, one PCIe topology. Copy the commands, not the conclusions.
-- **`qwen4exp` is experimental.** It is exercised by tests, not by a published benchmark.
+- **Qwen4-35B-A3B is supported and Volta-tuned, but not yet benchmarked here.** Its kernels — QPN NVFP4/FP8, lightning indexer, `sm_70` QSA sparse attention, MoE MMQ — ship in `v0.1.4` and are covered by `tests/test-volta-qpn.cpp`, `tests/test-qwen4exp-mtp-conversion.py` and `tests/test-qwen4exp-qsa-kvarn-static.py`. There is no published side-by-side table for it yet, so no speedup is claimed for it in this README.
 - **No model weights are distributed here.** Model licenses are your responsibility.
 
 ## Documentation
