@@ -13,7 +13,7 @@
 | | |
 | :--- | :--- |
 | **Latest release** | [`v0.1.4`](https://github.com/Ianhsieh122/qwen-cpp/releases/latest) — prebuilt Windows + Ubuntu binaries, CUDA 12.9, `sm_70` + `sm_86`, with `SHA256SUMS.txt` |
-| **README describes** | `main` at `415f8723f` (2026-12-06) |
+| **Code state described** | `415f8723f` (2026-12-06), two commits past the `v0.1.4` tag |
 | **Engine base** | BeeLlama.cpp `v0.5.1` (merges llama.cpp master `918fe468d`) |
 | **License** | MIT |
 
