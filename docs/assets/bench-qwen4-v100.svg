@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="742" viewBox="0 0 820 742" role="img" aria-label="Qwen4-35B-A3B throughput on 2x Tesla V100">
+<rect width="820" height="742" fill="#f8fafc"/>
+<g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, sans-serif">
+<text x="24" y="30" font-size="19" font-weight="700" fill="#0f172a">Qwen4-35B-A3B on 2× Tesla V100-SXM2-16GB (PCIe)</text>
+<text x="24" y="50" font-size="12" fill="#475569">UD-Q4_K_M · llama-server b14047-1cac971ea · 163,840 context · backend sampling · measured 2026-12-05</text>
+<text x="196.0" y="91.0" font-size="13" fill="#0f172a" font-weight="600" text-anchor="start">Decode  ·  tokens per second</text>
+<text x="796.0" y="91.0" font-size="11" fill="#64748b" font-weight="400" text-anchor="end">8 workloads · MTP speculation</text>
+<line x1="208.0" y1="104" x2="208.0" y2="358" stroke="#e2e8f0" stroke-width="1"/>
+<text x="208.0" y="376.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">0</text>
+<line x1="312.0" y1="104" x2="312.0" y2="358" stroke="#e2e8f0" stroke-width="1"/>
+<text x="312.0" y="376.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">20</text>
+<line x1="416.0" y1="104" x2="416.0" y2="358" stroke="#e2e8f0" stroke-width="1"/>
+<text x="416.0" y="376.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">40</text>
+<line x1="520.0" y1="104" x2="520.0" y2="358" stroke="#e2e8f0" stroke-width="1"/>
+<text x="520.0" y="376.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">60</text>
+<line x1="624.0" y1="104" x2="624.0" y2="358" stroke="#e2e8f0" stroke-width="1"/>
+<text x="624.0" y="376.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">80</text>
+<line x1="728.0" y1="104" x2="728.0" y2="358" stroke="#e2e8f0" stroke-width="1"/>
+<text x="728.0" y="376.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">100</text>
+<line x1="208" y1="104" x2="208" y2="358" stroke="#cbd5e1" stroke-width="1"/>
+<text x="198.0" y="122.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">chat turn 316 tok</text>
+<rect x="208" y="111" width="426.1" height="20" rx="3" fill="#2563eb"/>
+<text x="642.1" y="124.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">82.0</text>
+<text x="198.0" y="154.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~4K prompt</text>
+<rect x="208" y="143" width="346.2" height="20" rx="3" fill="#2563eb"/>
+<text x="562.2" y="156.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">66.6</text>
+<text x="198.0" y="186.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~16K prompt</text>
+<rect x="208" y="175" width="313.6" height="20" rx="3" fill="#2563eb"/>
+<text x="529.6" y="188.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">60.3</text>
+<text x="198.0" y="218.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~32K prompt</text>
+<rect x="208" y="207" width="387.9" height="20" rx="3" fill="#2563eb"/>
+<text x="603.9" y="220.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">74.6</text>
+<text x="198.0" y="250.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~56K prompt</text>
+<rect x="208" y="239" width="333.8" height="20" rx="3" fill="#2563eb"/>
+<text x="549.8" y="252.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">64.2</text>
+<text x="198.0" y="282.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~56K prompt, cached</text>
+<rect x="208" y="271" width="361.8" height="20" rx="3" fill="#2563eb"/>
+<text x="577.8" y="284.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">69.6</text>
+<text x="198.0" y="314.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~56K prompt + tools</text>
+<rect x="208" y="303" width="263.6" height="20" rx="3" fill="#2563eb"/>
+<text x="479.6" y="316.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">50.7</text>
+<text x="198.0" y="346.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">16K ctx, 1K generated</text>
+<rect x="208" y="335" width="320.3" height="20" rx="3" fill="#2563eb"/>
+<text x="536.3" y="348.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">61.6</text>
+<text x="196.0" y="415.0" font-size="13" fill="#0f172a" font-weight="600" text-anchor="start">Prefill  ·  tokens per second</text>
+<text x="796.0" y="415.0" font-size="11" fill="#64748b" font-weight="400" text-anchor="end">prompt processing</text>
+<line x1="208.0" y1="428" x2="208.0" y2="682" stroke="#e2e8f0" stroke-width="1"/>
+<text x="208.0" y="700.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">0</text>
+<line x1="381.3" y1="428" x2="381.3" y2="682" stroke="#e2e8f0" stroke-width="1"/>
+<text x="381.3" y="700.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">600</text>
+<line x1="554.7" y1="428" x2="554.7" y2="682" stroke="#e2e8f0" stroke-width="1"/>
+<text x="554.7" y="700.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">1,200</text>
+<line x1="728.0" y1="428" x2="728.0" y2="682" stroke="#e2e8f0" stroke-width="1"/>
+<text x="728.0" y="700.0" font-size="10" fill="#64748b" font-weight="400" text-anchor="middle">1,800</text>
+<line x1="208" y1="428" x2="208" y2="682" stroke="#cbd5e1" stroke-width="1"/>
+<text x="198.0" y="446.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">chat turn 316 tok</text>
+<rect x="208" y="435" width="116.3" height="20" rx="3" fill="#0d9488"/>
+<text x="332.3" y="448.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">402</text>
+<text x="198.0" y="478.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~4K prompt</text>
+<rect x="208" y="467" width="425.9" height="20" rx="3" fill="#0d9488"/>
+<text x="641.9" y="480.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">1,474</text>
+<text x="198.0" y="510.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~16K prompt</text>
+<rect x="208" y="499" width="467.3" height="20" rx="3" fill="#0d9488"/>
+<text x="683.3" y="512.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">1,618</text>
+<text x="198.0" y="542.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~32K prompt</text>
+<rect x="208" y="531" width="425.1" height="20" rx="3" fill="#0d9488"/>
+<text x="641.1" y="544.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">1,472</text>
+<text x="198.0" y="574.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~56K prompt</text>
+<rect x="208" y="563" width="418.1" height="20" rx="3" fill="#0d9488"/>
+<text x="634.1" y="576.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">1,447</text>
+<text x="198.0" y="606.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~56K prompt, cached</text>
+<text x="214.0" y="606.0" font-size="10.5" fill="#64748b" font-weight="400" text-anchor="start">n/a - prompt served from cache</text>
+<text x="198.0" y="638.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">~56K prompt + tools</text>
+<rect x="208" y="627" width="470.0" height="20" rx="3" fill="#0d9488"/>
+<text x="686.0" y="640.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">1,627</text>
+<text x="198.0" y="670.0" font-size="11.5" fill="#334155" font-weight="400" text-anchor="end">16K ctx, 1K generated</text>
+<rect x="208" y="659" width="471.0" height="20" rx="3" fill="#0d9488"/>
+<text x="687.0" y="672.0" font-size="11.5" fill="#0f172a" font-weight="600" text-anchor="start">1,630</text>
+</g>
+</svg>
