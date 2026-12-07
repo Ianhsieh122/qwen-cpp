@@ -25,6 +25,9 @@ env:
   # dropped NVIDIA Volta (sm_70 / Tesla V100) support completely.
   CUDA_VERSION: '12.9'
   CUDA_ARCHITECTURES: '70;86'
+  # Cache-key token for the arch set. Must differ from ci.yml (sm70) so release
+  # and CI never restore or overwrite each other's compiler caches.
+  CUDA_ARCH_TAG: 'sm70_86'
   # Prebuilt Web UI assets embedded into llama-server, from the upstream
   # ggml-org/llama-ui bucket. That bucket is keyed by llama.cpp's own build
   # number, which this fork does not share, so a derived `b<count>` revision
@@ -70,7 +73,7 @@ jobs:
     timeout-minutes: 360
     env:
       CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_MAXSIZE: 2G
+      CCACHE_MAXSIZE: 1.5G
 
     steps:
       - name: Checkout
@@ -107,14 +110,20 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}/.ccache
-          key: ccache-cuda129-ubuntu2404-${{ env.CUDA_ARCHITECTURES }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-${{ github.sha }}
+          key: ccache-cuda129-ubuntu2404-${{ env.CUDA_ARCH_TAG }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            ccache-cuda129-ubuntu2404-${{ env.CUDA_ARCHITECTURES }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-
-            ccache-cuda129-ubuntu2404-${{ env.CUDA_ARCHITECTURES }}-
+            ccache-cuda129-ubuntu2404-${{ env.CUDA_ARCH_TAG }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-
+            ccache-cuda129-ubuntu2404-${{ env.CUDA_ARCH_TAG }}-
 
       - name: Configure & build Linux CUDA release binaries
         run: |
-          ccache --zero-stats
+          # CCACHE_DIR comes from the job env and is exactly the path that
+          # actions/cache persists. Create it first so ccache cannot silently
+          # fall back to ~/.cache/ccache, which would leave the saved archive
+          # empty while the build still runs uncached.
+          mkdir -p "$CCACHE_DIR"
+          ccache -z
+          du -sh "$CCACHE_DIR" || true
           cmake -S . -B build-linux-cuda -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             '-DCMAKE_BUILD_RPATH=$ORIGIN' \
@@ -142,7 +151,9 @@ jobs:
             -DLLAMA_BUILD_EXAMPLES=OFF
           cmake --build build-linux-cuda --parallel 3 \
             --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops
-          ccache --show-stats
+          ccache -s
+          ccache -p | grep -E 'cache_dir|max_size' || true
+          du -sh "$CCACHE_DIR" || true
 
       - name: Verify embedded UI assets
         # A prebuilt asset tree that does not match any layout this checkout
@@ -195,7 +206,7 @@ jobs:
     timeout-minutes: 360
     env:
       SCCACHE_DIR: ${{ github.workspace }}\.sccache
-      SCCACHE_CACHE_SIZE: 3G
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout
@@ -218,10 +229,10 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}\.sccache
-          key: sccache-cuda129-win2022-${{ env.CUDA_ARCHITECTURES }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-${{ github.sha }}
+          key: sccache-cuda129-win2022-${{ env.CUDA_ARCH_TAG }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            sccache-cuda129-win2022-${{ env.CUDA_ARCHITECTURES }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-
-            sccache-cuda129-win2022-${{ env.CUDA_ARCHITECTURES }}-
+            sccache-cuda129-win2022-${{ env.CUDA_ARCH_TAG }}-${{ hashFiles('CMakeLists.txt', 'ggml/src/ggml-cuda/CMakeLists.txt') }}-
+            sccache-cuda129-win2022-${{ env.CUDA_ARCH_TAG }}-
 
       - name: Install minimal CUDA 12.9 toolkit (NVIDIA redist)
         shell: pwsh
@@ -310,8 +321,10 @@ jobs:
             --target llama-server llama-cli llama-bench llama-perplexity test-backend-ops
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Do NOT stop the sccache server here. mozilla-actions/sccache-action's
+          # post step reads the live server counters; stopping it first is why
+          # every run reported "0 hits, 0 misses, 0 errors".
           & sccache --show-stats
-          & sccache --stop-server | Out-Null
 
       - name: Verify embedded UI assets
         # A prebuilt asset tree that does not match any layout this checkout
