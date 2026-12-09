@@ -6,10 +6,10 @@ A small performance fork of [Anbeeld's BeeLlama.cpp](https://github.com/Anbeeld/
 
 | | |
 | :--- | :--- |
-| **Latest release** | [`v0.1.4`](https://github.com/Ianhsieh122/qwen-cpp/releases/latest) — Windows + Ubuntu CUDA 12.9 binaries (`sm_70`, `sm_86`), `SHA256SUMS.txt` |
+| **Latest release** | [`v0.1.5`](https://github.com/Ianhsieh122/qwen-cpp/releases/latest) — Windows + Ubuntu CUDA 12.9 binaries (`sm_70`, `sm_86`), `SHA256SUMS.txt` |
 | **Models** | **Qwen4-35B-A3B** (`qwen4exp`) · **Qwen 3.5 / 3.8 27B** (`qwen35`, `qwen38`) |
 | **Engine base** | BeeLlama.cpp `v0.5.1` (llama.cpp `918fe468d`) · MIT |
-| **Code state described** | `415f8723f` |
+| **Code state described** | `v0.1.5` (`59920b51c`) |
 
 [Benchmarks](#benchmarks) · [Quick start](#quick-start) · [Build](#build) · [Run](#run) · [Flags](#flags-that-matter) · [Troubleshooting](#troubleshooting) · [Full benchmark detail](docs/benchmarks-v100.md)
 
@@ -29,11 +29,24 @@ Everything else — Qwen 3.5/3.8 27B, KVarN KV compression, speculative decoding
 
 ## Benchmarks
 
-**50–82 tok/s decode and 1.4–1.6K tok/s prefill** on 2× Tesla V100-SXM2-16GB joined by PCIe, with MTP speculation accepting ~51–63% of drafts.
+**Up to 3.08K tok/s prefill (`llama-bench`) / 2.52K tok/s server prefill with MTP, and 60–85 tok/s decode** on 2× Tesla V100-SXM2-16GB joined by PCIe 2.0 ×1.
+
+### Qwen4-35B-A3B on 2× V100 — `v0.1.5` (`59920b51c`)
+
+`Qwen4-35B-A3B-UD-Q4_K_M`, 2× Tesla V100-SXM2-16GB (`sm_70`, PCIe 2.0 ×1), `-sm layer -ts 1.12/1 -ngl 99 -fa 1 -b 8192 -ub 2048 -ctk f16 -ctv f16 -ot per_layer_token_embd=CPU -t 6`, measured 2026-12-09 (`llama-bench`, `-r 2`, 100% lossless vs `b3cf96fa5`):
+
+| Test | Pre-`v0.1.5` (`b3cf96fa5`) | **`v0.1.5` (`59920b51c`)** | Gain |
+| :--- | ---: | ---: | ---: |
+| `pp2048` | 1,961.5 t/s | **2,761.5 t/s** | **+40.8%** |
+| `pp8192` | 2,093.3 t/s | **3,079.7 t/s** | **+47.1%** |
+| `pp16384` | 2,038.8 t/s | **3,068.4 t/s** | **+50.5%** |
+| `pp32768` | — | **2,899.5 t/s** | — |
+| `tg64` (no MTP) | 59.6 t/s | **60.6 t/s** | **+1.7%** |
+| Server 7.7K prompt + MTP (`--split-act-type q8_0`, `n-max 2`) | ~1,474–1,631 t/s (`v0.1.4`) | **2,492–2,517 t/s** (decode **84.5–84.9 t/s**) | **+54–70%** |
 
 ![Qwen4-35B-A3B throughput on 2× Tesla V100](docs/assets/bench-qwen4-v100.svg)
 
-### Qwen4-35B-A3B on 2× V100
+#### Earlier `v0.1.4` end-to-end chat-turn profile (`1cac971ea`)
 
 | Workload | Prefill (t/s) | Decode (t/s) | Draft accepted |
 | :--- | ---: | ---: | ---: |
@@ -51,6 +64,10 @@ Everything else — Qwen 3.5/3.8 27B, KVarN KV compression, speculative decoding
 - The **first** request on a fresh server is cold (206 t/s prefill); the table shows warm figures.
 - **Decode tracks draft acceptance, not context length** — that is why 32K is faster than 16K here.
 - A cached-prefix row's prefill is the cost of the few re-processed tokens, not a 56K prefill.
+- **Batch geometry:** `-ub 2048` adds +4.8% at 8K and +6.1–6.3% at 16–32K over
+  `-ub 1024`; `-b` alone is neutral. Use 2048 when VRAM allows, 1024 at maximal context.
+  `--spec-draft-n-max 2` remains optimal. Full data, kernel microbenchmarks and negative
+  results: [Volta tuning notes](docs/volta-tuning-notes.md).
 
 [Full table, caveats and methodology →](docs/benchmarks-v100.md)
 
@@ -82,7 +99,7 @@ Optimisations listed under [What changed](#what-changed) landed **after** that c
 
 ```powershell
 # 1. Get a build: a release archive, or build from source below.
-#    qwen-cpp-v0.1.4-bin-win-cuda-12.9-sm70_86-x64.zip
+#    qwen-cpp-v0.1.5-bin-win-cuda-12.9-sm70_86-x64.zip
 #    + cudart-qwen-cpp-bin-win-cuda-12.9-x64.zip only if CUDA 12.9 is not on PATH.
 
 # 2. Confirm the build sees your GPUs (CUDA0, CUDA1, ...).
@@ -91,7 +108,7 @@ Optimisations listed under [What changed](#what-changed) landed **after** that c
 # 3. Serve Qwen4-35B-A3B on http://127.0.0.1:8080
 .\llama-server.exe -m Qwen4-35B-A3B-Q4_K_M.gguf `
   --split-act-type q8_0 --backend-sampling --jinja `
-  -ngl 99 -ncmoe 16 -c 32768 -b 4096 -ub 1024 -fa on -ctk q8_0 -ctv q8_0 `
+  -ngl 99 -ncmoe 16 -c 32768 -b 8192 -ub 2048 -fa on -ctk q8_0 -ctv q8_0 `
   --host 127.0.0.1 --port 8080
 ```
 
@@ -108,7 +125,7 @@ Then open `http://127.0.0.1:8080` for the built-in Web UI, or `curl http://127.0
 - **Toolchain:** CMake ≥ 3.14 and a C++17 compiler (MSVC 2022 + Ninja on Windows, gcc/clang on Linux). Python 3.10+ only for conversion.
 - **No NVLink needed.** Mixed, PCIe-only topologies are the design point.
 - **Weights:** `Qwen4-35B-A3B-*.gguf` (~20 GB at 4-bit) with an optional `*-mtp.gguf` drafter, or `Qwen3.8-27B-UD-Q4_K_XL.gguf` (16.34 GiB) with `mtp-Qwen3.8-27B-Q4_0.gguf`.
-- **Quant choice on Volta:** `Q5_K`, `Q6_K`, `IQ4_XS`, NVFP4 and FP8 hit Tensor-Core paths. Plain `Q4_K`/`Q8_0` run the standard CUDA paths.
+- **Quant choice on Volta:** `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_XS`, NVFP4 and FP8 hit Volta `m8n8k4` Tensor-Core paths. `Q8_0` runs cuBLAS / standard CUDA paths.
 
 If your checkpoint ships PLE embeddings as a separate shard, attach it with `--ple <shard.gguf>` (repeatable, any drive).
 
@@ -210,7 +227,7 @@ Prompt caching is transactional and on by default — pass `--no-cache-prompt` f
 | `--split-act-type` | `q8_0` | ~3.8× smaller cross-GPU activations; measured **+13%** server prefill on PCIe 2.0 x1. |
 | `-ctk` / `-ctv` | `q8_0` / `q4_0` | KV VRAM 2×–4× smaller **and** faster 64K decode on the 27B. |
 | `-ctk` / `-ctv` | `kvarn2`–`kvarn8` | Variance-normalised KV quantisation; pair with `--kv-tail-tokens`. |
-| `-b` / `-ub` | `8192` / `1024` | Keeps Volta Tensor-Core prefill saturated within 16 GB cards. |
+| `-b` / `-ub` | `8192` / `2048` | 2048-token ubatches add ~5% prefill at 8K and ~6% at 16–32K; drop to 1024 if VRAM is tight. |
 | `--backend-sampling` | *(flag)* | Samples on the GPU instead of copying vocabulary logits over PCIe. |
 | `--spec-draft-device` / `-ubd` | `CUDA2` / `1024` | Pins the drafter to its own GPU, with its own micro-batch. |
 
@@ -224,13 +241,12 @@ Releases ship binaries and are not tied to upstream build numbers. Full notes in
 
 | Version | Headline |
 | :--- | :--- |
+| [`v0.1.5`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.5) | **+41–51% lossless Volta/multi-GPU prefill**: pipeline parallelism with host-resident PLE, fused dilated `SSM_CONV + SiLU` PLE conv1d, raw quantized `IQ4_NL`/`Q5_K` embedding uploads, on-GPU QSA `pool_mask`, Volta `m8n8k4` MoE MMQ inner-loop + 2-block/SM occupancy (`J <= 64`), plus lower-overhead Volta softmax/reduce/concat and async MTP draft decode |
 | [`v0.1.4`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.4) | **Qwen4-35B-A3B support**: QPN NVFP4/FP8, `m8n8k4` MoE MMQ, `sm_70` QSA sparse attention, lightning indexer, two-pass top-k, hyper-connection fusions |
 | [`v0.1.3`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.3) | Volta decode pass: MMVQ crossover, CUDA graph cache, shared `Q8_1` cache, GDN fixes |
 | [`v0.1.2`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.2) | Linux CUDA bundle actually published |
 | [`v0.1.1`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.1) | Volta small-T `D=256` attention, fused `RMS_NORM + MUL + IMROPE`, MTP window flags |
 | [`v0.1.0`](https://github.com/Ianhsieh122/qwen-cpp/releases/tag/v0.1.0) | First fork release: Volta GDN Tensor Cores, GQA-6 vector decode, `--split-act-type` |
-
-Since `v0.1.4` (on `main`, unreleased): lower-overhead Volta softmax/reduce/concat kernels, QSA routing that no longer degrades deep-context sparse decode, asynchronous single-ubatch MTP draft decode, and Qwen4 MTP residual/`eh_proj` fixes.
 
 ---
 

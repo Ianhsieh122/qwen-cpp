@@ -160,3 +160,70 @@ llama-server -m Qwen3.8-27B-UD-Q4_K_XL.gguf --device CUDA0,CUDA1 --split-mode la
   --model-draft mtp-Qwen3.8-27B-Q4_0.gguf --spec-type draft-mtp --spec-draft-device CUDA2 --spec-draft-ngl 99 `
   --spec-draft-n-max 3 --spec-draft-ubatch-size 1024 --spec-draft-backend-sampling --no-warmup
 ```
+
+---
+
+## 3. Qwen4-35B-A3B batch geometry (2026-12-08)
+
+Same model, rig and flags as section 1, measured with `llama-bench` (no speculation).
+Each row is 2 repetitions after one warmup; prompt processing in tok/s.
+
+| `-b` | `-ub` | pp2048 | pp8192 | pp16384 | pp32768 |
+| ---: | ----: | -----: | -----: | ------: | ------: |
+| 4096 | 1024 | 1950.8 | 1983.3 | 1901.1 | 1760.4 |
+| 4096 | 2048 | 1943.1 | 2074.3 | 2014.9 | 1867.6 |
+| 8192 | 1024 | 1962.4 | 1987.4 | 1906.2 | 1761.4 |
+| **8192** | **2048** | 1951.4 | **2078.0** | **2021.0** | **1868.4** |
+
+- `-ub 2048` is worth **+4.8%** at 8K and **+6.1–6.3%** at 16–32K over `-ub 1024`.
+- `-b` alone is neutral; `-ub 4096` regresses to ~1650 tok/s.
+- Decode is unchanged (59.6 tok/s without speculation; 88–100 tok/s with MTP) and
+  `--spec-draft-n-max 2` remains the optimum (4 and 6 are 20–33% slower).
+- Kernel microbenchmarks, tensor-split and MoE-cuBLAS results, and the remaining
+  QPN/grouped-GEMM path to larger gains: [Volta tuning notes](volta-tuning-notes.md).
+
+---
+
+## 4. Qwen4-35B-A3B `v0.1.5` lossless prefill optimizations (2026-12-09)
+
+Measured on the same 2× Tesla V100-SXM2-16GB rig (`sm_70`, PCIe 2.0 ×1, driver 561.17,
+CUDA 12.9, MSVC 2022) with `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` (+ shard 2),
+comparing `b3cf96fa5` vs `59920b51c` (`v0.1.5`).
+
+### 4.1 `llama-bench` (no speculation, `-b 8192 -ub 2048`, `-r 2`)
+
+```powershell
+$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+$env:CUDA_VISIBLE_DEVICES = "0,1"
+llama-bench.exe -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf `
+  -sm layer -ts 1.12/1 -ngl 99 -fa 1 -b 8192 -ub 2048 -ctk f16 -ctv f16 `
+  -ot per_layer_token_embd=CPU -lm none -lzm off -t 6 -p 2048,8192,16384,32768 -n 64 -r 2
+```
+
+| Test | `b3cf96fa5` (t/s) | `59920b51c` / `v0.1.5` (t/s) | Speedup |
+| :--- | ---: | ---: | ---: |
+| `pp2048` | 1,961.51 ± 17.43 | **2,761.49 ± 25.96** | **1.41× (+40.8%)** |
+| `pp8192` | 2,093.30 ± 9.49 | **3,079.65 ± 28.70** | **1.47× (+47.1%)** |
+| `pp16384` | 2,038.80 ± 4.75 | **3,068.41 ± 10.21** | **1.51× (+50.5%)** |
+| `pp32768` | — | **2,899.48 ± 6.63** | — |
+| `tg64` | 59.59 ± 0.07 | **60.58 ± 0.27** | **1.02× (+1.7%)** |
+
+### 4.2 End-to-end `llama-server` (`--split-act-type q8_0` + MTP `n-max 2`)
+
+```powershell
+llama-server.exe -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf `
+  -sm layer -ts 1.12/1 -ngl 99 -fa on -c 16384 -b 8192 -ub 2048 -ctk f16 -ctv f16 `
+  -ot per_layer_token_embd=CPU --split-act-type q8_0 --backend-sampling `
+  --spec-type draft-mtp --spec-draft-n-max 2 -t 6 --port 18099
+```
+
+Prompt: 7,711 tokens (`docs/beellama-features.md`), `n_predict = 128`, `temperature = 0`,
+`seed = 42`, `cache_prompt = false`:
+
+- Warm run 1: **2,492.35 t/s** prefill (3,093.9 ms) · **84.92 t/s** decode
+- Warm run 2: **2,516.52 t/s** prefill (3,064.2 ms) · **84.54 t/s** decode
+
+### 4.3 Verification (`59920b51c`)
+
+- `test-backend-ops` on `CUDA0` (V100): `MUL_MAT_ID` (`q4_K`, `q5_K`, `q6_K`, `iq4_xs`) 110/110 OK, `SSM_CONV` 75/75 OK, `CPY` 300/300 OK.
+- `llama-perplexity` (`-c 2048 -b 2048 -ub 2048 --chunks 4`, `docs/beellama-features.md` + `AGENTS.md`): `PPL = 12.6305 ± 0.5632`.
