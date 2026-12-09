@@ -1106,7 +1106,7 @@ llama_context::llama_context(
             model.n_gpu_layers() > (uint32_t) model.n_layer_offload() &&
             model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
             cparams.offload_kqv &&
-            !model.has_tensor_overrides() &&
+            !model.has_pipeline_blocking_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
         // pipeline parallelism requires support for async compute and events in all devices
@@ -4311,7 +4311,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                     }
                 }
             }
-        } else if (strcmp(name, "split_decompress") == 0 || strcmp(name, "h_nextn_f16") == 0 || strcmp(name, "layer_inp_f16") == 0) {
+        } else if (strcmp(name, "split_decompress") == 0 || strcmp(name, "h_nextn_f16") == 0 || strcmp(name, "layer_inp_f16") == 0 || strcmp(name, "ple_embd") == 0 || strcmp(name, "tok_embd_f32") == 0) {
             const auto & dev_target = (il >= 0) ? model.dev_layer(il) : model.dev_output();
             for (const auto & backend : backends) {
                 if (ggml_backend_get_device(backend.get()) == dev_target &&

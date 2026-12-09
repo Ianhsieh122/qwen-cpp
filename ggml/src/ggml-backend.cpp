@@ -2282,6 +2282,7 @@ static void ggml_materialize_causal_mask_f16_host(struct ggml_tensor * t) {
 
     const int32_t p_start = t->op_params[1];
     const int32_t n_valid = t->op_params[2];
+    const int32_t divisor = t->op_params[4] > 1 ? t->op_params[4] : 1;
     const int64_t n_kv    = t->ne[0];
     const int64_t n_rows  = t->ne[1] * t->ne[2] * t->ne[3];
     const int64_t row_el  = t->nb[1] / sizeof(uint16_t);
@@ -2289,7 +2290,8 @@ static void ggml_materialize_causal_mask_f16_host(struct ggml_tensor * t) {
 
     for (int64_t r = 0; r < n_rows; ++r) {
         const int64_t row_in_u = r % t->ne[1];
-        const int64_t raw_lim  = (int64_t) p_start + row_in_u + 1;
+        const int64_t raw_pos  = (int64_t) p_start + row_in_u + 1;
+        const int64_t raw_lim  = divisor > 1 ? (raw_pos > 0 ? raw_pos / divisor : 0) : raw_pos;
         const int64_t limit    = std::max<int64_t>(0, std::min<int64_t>(raw_lim, std::min<int64_t>(n_valid, n_kv)));
         uint16_t *    row_ptr  = data + r * row_el;
         std::memset(row_ptr, 0, (size_t) limit * sizeof(uint16_t));
@@ -2300,6 +2302,8 @@ static void ggml_materialize_causal_mask_f16_host(struct ggml_tensor * t) {
 
 typedef bool (*ggml_backend_fill_causal_mask_f16_async_t)(
         ggml_backend_t backend, struct ggml_tensor * dst, int32_t p_start, int32_t n_valid);
+typedef bool (*ggml_backend_fill_causal_mask_f16_div_async_t)(
+        ggml_backend_t backend, struct ggml_tensor * dst, int32_t p_start, int32_t n_valid, int32_t divisor);
 
 static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
     return t->buffer != NULL &&
@@ -2326,17 +2330,34 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         if (input->op == GGML_OP_NONE && input->op_params[0] == GGML_CAUSAL_MASK_MAGIC && !sched->callback_eval) {
-            auto fill_fn = (ggml_backend_fill_causal_mask_f16_async_t) ggml_backend_reg_get_proc_address(
-                    ggml_backend_dev_backend_reg(split_backend->device),
-                    "ggml_backend_fill_causal_mask_f16_async");
-            if (fill_fn != nullptr) {
-                if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
-                    ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-                } else {
-                    ggml_backend_synchronize(split_backend);
+            const int32_t divisor = input->op_params[4] > 1 ? input->op_params[4] : 1;
+            if (divisor > 1) {
+                auto fill_div_fn = (ggml_backend_fill_causal_mask_f16_div_async_t) ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(split_backend->device),
+                        "ggml_backend_fill_causal_mask_f16_div_async");
+                if (fill_div_fn != nullptr) {
+                    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                    } else {
+                        ggml_backend_synchronize(split_backend);
+                    }
+                    if (fill_div_fn(split_backend, input_cpy, input->op_params[1], input->op_params[2], divisor)) {
+                        return false;
+                    }
                 }
-                if (fill_fn(split_backend, input_cpy, input->op_params[1], input->op_params[2])) {
-                    return false;
+            } else {
+                auto fill_fn = (ggml_backend_fill_causal_mask_f16_async_t) ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(split_backend->device),
+                        "ggml_backend_fill_causal_mask_f16_async");
+                if (fill_fn != nullptr) {
+                    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+                        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+                    } else {
+                        ggml_backend_synchronize(split_backend);
+                    }
+                    if (fill_fn(split_backend, input_cpy, input->op_params[1], input->op_params[2])) {
+                        return false;
+                    }
                 }
             }
             if (input->op_params[3] == 0) {

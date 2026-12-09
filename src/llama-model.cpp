@@ -1183,6 +1183,7 @@ struct llama_model::impl {
     std::vector<layer_dev> dev_layer;
 
     bool has_tensor_overrides;
+    bool has_pipeline_blocking_overrides = false;
 
     std::vector<float> tensor_split_owned;
 };
@@ -1258,6 +1259,7 @@ llama_model::llama_model(const llama_model_params & params) : params(params), pi
         this->params.tensor_split = pimpl->tensor_split_owned.data();
     }
     pimpl->has_tensor_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides[0].pattern;
+    pimpl->has_pipeline_blocking_overrides = pimpl->has_tensor_overrides;
 }
 
 llama_model::~llama_model() {
@@ -2109,6 +2111,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    // qwen4exp gathers a host-resident per_layer_token_embd table directly in set_input()
+    // without inserting a CPU split into the graph, so overriding only per_layer_token_embd
+    // does not break multi-GPU pipeline parallelism.
+    if (pimpl->has_tensor_overrides && !ml.has_non_input_tensor_overrides &&
+            arch == LLM_ARCH_QWEN4EXP &&
+            per_layer_tok_embd != nullptr && per_layer_tok_embd->buffer != nullptr &&
+            ggml_backend_buffer_is_host(per_layer_tok_embd->buffer)) {
+        pimpl->has_pipeline_blocking_overrides = false;
+    }
+
     load_tensors_hadamard();
 
     return true;
@@ -2886,6 +2898,10 @@ ggml_backend_buffer_type_t llama_model::select_buft(int il) const {
 
 bool llama_model::has_tensor_overrides() const {
     return pimpl->has_tensor_overrides;
+}
+
+bool llama_model::has_pipeline_blocking_overrides() const {
+    return pimpl->has_pipeline_blocking_overrides;
 }
 
 const ggml_tensor * llama_model::get_tensor(const char * name) const {

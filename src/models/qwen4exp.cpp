@@ -377,7 +377,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * rms = ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps);
+    cb(rms, "norm", il);
+    ggml_tensor * xn = ggml_mul(ctx0, rms, w_norm);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -487,8 +489,71 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_build_forward_expand(gf, ple_emb);
     }
 
-    ggml_tensor * inpL = build_inp_embd(model.tok_embd);
-    cb(inpL, "model.input_embed", -1);
+    ggml_tensor * inpL = nullptr;
+    {
+        ggml_tensor * te = model.tok_embd;
+        ggml_backend_dev_t dev0 = model.dev_layer(0);
+        const bool te_host = te != nullptr && te->buffer != nullptr &&
+            ggml_backend_buffer_is_host(te->buffer) && te->data != nullptr;
+        const bool dev0_ok = dev0 != nullptr &&
+            (ggml_backend_dev_type(dev0) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+             std::strstr(ggml_backend_dev_name(dev0), "CUDA") != nullptr);
+        const bool te_type_ok = te != nullptr &&
+            (te->type == GGML_TYPE_Q2_K || te->type == GGML_TYPE_Q3_K ||
+             te->type == GGML_TYPE_Q4_K || te->type == GGML_TYPE_Q5_K ||
+             te->type == GGML_TYPE_Q6_K || te->type == GGML_TYPE_IQ4_XS ||
+             te->type == GGML_TYPE_IQ4_NL || te->type == GGML_TYPE_Q4_0 ||
+             te->type == GGML_TYPE_Q4_1 || te->type == GGML_TYPE_Q5_0 ||
+             te->type == GGML_TYPE_Q5_1 || te->type == GGML_TYPE_Q8_0) &&
+            n_embd % ggml_blck_size(te->type) == 0;
+
+        if (te_host && dev0_ok && te_type_ok && ubatch.token != nullptr && !ubatch.is_mixed() &&
+                loras->empty() && n_embd == hparams.n_embd_inp() &&
+                cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT &&
+                build_hadamard_inverse_embd(te, te) == te) {
+            struct llm_graph_input_qwen4exp_tok_embd : public llm_graph_input_i {
+                explicit llm_graph_input_qwen4exp_tok_embd(const llama_model & model) : model(model) {}
+
+                void set_input(const llama_ubatch * ub) override {
+                    const ggml_tensor * tbl = model.tok_embd;
+                    const size_t row_sz = ggml_row_size(tbl->type, tbl->ne[0]);
+                    const uint8_t * src = (const uint8_t *) tbl->data;
+                    const int64_t nt    = ub->n_tokens;
+                    host_raw.resize((size_t) nt * row_sz);
+                    GGML_ASSERT(host_raw.size() == ggml_nbytes(emb));
+                    for (int64_t i = 0; i < nt; ++i) {
+                        const int32_t tok = ub->token[i];
+                        GGML_ASSERT(tok >= 0 && tok < tbl->ne[1]);
+                        std::memcpy(host_raw.data() + (size_t) i * row_sz, src + (size_t) tok * row_sz, row_sz);
+                    }
+                    ggml_backend_tensor_set(emb, host_raw.data(), 0, host_raw.size());
+                }
+
+                bool can_reuse(const llm_graph_params & params) override {
+                    return params.ubatch.token != nullptr && !params.ubatch.is_mixed() &&
+                           emb != nullptr && emb->ne[1] == params.ubatch.n_tokens;
+                }
+
+                ggml_tensor *        emb = nullptr;
+                const llama_model &  model;
+                std::vector<uint8_t> host_raw;
+            };
+
+            auto te_inp = std::make_unique<llm_graph_input_qwen4exp_tok_embd>(model);
+            te_inp->emb = ggml_new_tensor_2d(ctx0, te->type, n_embd, n_tokens);
+            ggml_set_input(te_inp->emb);
+            ggml_set_name(te_inp->emb, "tok_embd_raw");
+            ggml_tensor * emb_raw = te_inp->emb;
+            res->add_input(std::move(te_inp));
+
+            inpL = ggml_cast(ctx0, emb_raw, GGML_TYPE_F32);
+            ggml_set_name(inpL, "tok_embd_f32");
+            cb(inpL, "tok_embd_f32", 0);
+        } else {
+            inpL = build_inp_embd(model.tok_embd);
+            cb(inpL, "model.input_embed", -1);
+        }
+    }
     ggml_build_forward_expand(gf, inpL);
 
     // the QSA layers share one set of k-pool inputs
@@ -1395,15 +1460,16 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
         const int64_t n_tokens = params.ubatch.n_tokens;
-        // the host path uploads already-gathered F16 rows, the other one gathers on the backend
+        // the host path uploads already-gathered rows (raw quantized or F16), the other one gathers on the backend
         if (emb) {
-            return emb->ne[1] == n_tokens && emb->type == GGML_TYPE_F16;
+            return emb->ne[1] == n_tokens &&
+                   (emb->type == GGML_TYPE_F16 || emb->type == model.per_layer_tok_embd->type);
         }
         return rows && rows->ne[0] == (int64_t) model.hparams.ple_n_heads * n_tokens;
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens], backend gather path
-    ggml_tensor * emb  = nullptr;   // F16 [ple_head_dim * ple_n_heads, n_tokens], host gather path
+    ggml_tensor * emb  = nullptr;   // raw quantized or F16 [ple_head_dim * ple_n_heads, n_tokens], host gather path
 
     const llama_model & model;
 
@@ -1414,6 +1480,7 @@ public:
     std::vector<llama_token> prev;
     std::vector<int32_t>     idx;
     std::vector<ggml_fp16_t> host_emb;
+    std::vector<uint8_t>     host_raw;
     std::vector<float>       row_scratch;
 };
 
@@ -1499,12 +1566,27 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_dims = ple->ne[0];                          // ple_head_dim
     const size_t  row_sz = ggml_row_size(ple->type, n_dims);
     const uint8_t * src  = (const uint8_t *) ple->data;
+    const size_t n_rows  = idx.size();
+
+    // Fast path: upload raw quantized rows directly and dequantize on the PLE GPU.
+    // Avoids CPU dequantization, FP16 intermediate rounding, and ~3.5x PCIe traffic for IQ4_NL.
+    if (emb->type == ple->type) {
+        host_raw.resize(n_rows * row_sz);
+        GGML_ASSERT(host_raw.size() == ggml_nbytes(emb));
+        for (size_t r = 0; r < n_rows; ++r) {
+            const int32_t row = idx[r];
+            GGML_ASSERT(row >= 0 && row < ple->ne[1]);
+            std::memcpy(host_raw.data() + r * row_sz, src + (size_t) row * row_sz, row_sz);
+        }
+        ggml_backend_tensor_set(emb, host_raw.data(), 0, host_raw.size());
+        return;
+    }
+
     const float   scale  = model.per_layer_tok_embd_s != nullptr ? model.per_layer_tok_embd_scale : 1.0f;
 
     const auto * traits = ggml_get_type_traits(ple->type);
     GGML_ASSERT(traits != nullptr);
 
-    const size_t n_rows = idx.size();
     host_emb.resize(n_rows * (size_t) n_dims);
 
     // a prefill batch is worth the thread wake; a decode or MTP step must stay inline
@@ -1599,12 +1681,36 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
+    int ple_il = 0;
+    for (int il = 0; il < n_layer; ++il) {
+        if (hparams.is_ple(il)) {
+            ple_il = il;
+            break;
+        }
+    }
+
+    bool raw_quant_upload = false;
     if (qwen4exp_ple_is_host(model)) {
-        // -ot per_layer_token_embd=CPU: gather on the host and upload F16 once per ubatch,
-        // instead of a CPU get_rows node that ships the same rows as F32 over PCIe
-        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, hparams.ple_head_dim * n_heads, n_tokens);
-        ggml_set_input(ple_inp->emb);
-        ggml_set_name(ple_inp->emb, "ple_embd_f16");
+        const ggml_type ple_type = model.per_layer_tok_embd->type;
+        ggml_backend_dev_t ple_dev = model.dev_layer(ple_il);
+        const bool dev_supports_raw = ple_dev != nullptr &&
+            (ggml_backend_dev_type(ple_dev) == GGML_BACKEND_DEVICE_TYPE_CPU ||
+             std::strstr(ggml_backend_dev_name(ple_dev), "CUDA") != nullptr);
+        if (dev_supports_raw &&
+                (ple_type == GGML_TYPE_IQ4_NL || ple_type == GGML_TYPE_Q4_0 || ple_type == GGML_TYPE_Q4_1 ||
+                 ple_type == GGML_TYPE_Q5_0 || ple_type == GGML_TYPE_Q5_1 || ple_type == GGML_TYPE_Q8_0) &&
+                hparams.ple_head_dim % ggml_blck_size(ple_type) == 0) {
+            raw_quant_upload = true;
+            ple_inp->emb = ggml_new_tensor_2d(ctx0, ple_type, hparams.ple_head_dim * n_heads, n_tokens);
+            ggml_set_input(ple_inp->emb);
+            ggml_set_name(ple_inp->emb, "ple_embd_raw");
+        } else {
+            // -ot per_layer_token_embd=CPU: gather on the host and upload F16 once per ubatch,
+            // instead of a CPU get_rows node that ships the same rows as F32 over PCIe
+            ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, hparams.ple_head_dim * n_heads, n_tokens);
+            ggml_set_input(ple_inp->emb);
+            ggml_set_name(ple_inp->emb, "ple_embd_f16");
+        }
     } else {
         ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
         ggml_set_input(ple_inp->rows);
@@ -1615,10 +1721,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     res->add_input(std::move(ple_inp));
 
     if (emb) {
-        // the PLE matmuls read F32, so widen on the device that runs the PLE layer
+        // the PLE matmuls read F32, so dequantize/widen on the device that runs the PLE layer
         ggml_tensor * cur = ggml_cast(ctx0, emb, GGML_TYPE_F32);
         ggml_set_name(cur, "ple_embd_f32");
-        cb(cur, "ple_embd", -1);
+        cb(cur, "ple_embd", ple_il);
+        if (raw_quant_upload && model.per_layer_tok_embd_s != nullptr) {
+            cur = ggml_scale(ctx0, cur, model.per_layer_tok_embd_scale);
+            cb(cur, "ple_embd_scaled", ple_il);
+        }
         return cur;
     }
 
@@ -1691,14 +1801,31 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
             hist, hc_dim, il);
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
+    ggml_tensor * conv_out = nullptr;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    // Fast path: dilated depthwise causal conv directly via GGML_OP_SSM_CONV (fuses with SiLU on CUDA),
+    // avoiding the expensive im2col + batched matmul + permute + cont materialization.
+    if ((w->type == GGML_TYPE_F32 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_BF16) &&
+            w->ne[0] == kern && w->ne[1] == 1 && w->ne[2] == hc_dim &&
+            hc_dim % 128 == 0 && dil >= 1) {
+        ggml_tensor * w2d = ggml_reshape_2d(ctx0, w, kern, hc_dim);
+        if (w2d->type != GGML_TYPE_F32) {
+            w2d = ggml_cast(ctx0, w2d, GGML_TYPE_F32);
+        }
+        conv_out = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, hc_dim, n_seq_tokens, n_seqs);
+        conv_out->op           = GGML_OP_SSM_CONV;
+        conv_out->src[0]       = padded;
+        conv_out->src[1]       = w2d;
+        conv_out->op_params[0] = (int32_t) dil;
+    } else {
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);

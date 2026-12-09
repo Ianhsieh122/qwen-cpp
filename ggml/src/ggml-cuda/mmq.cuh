@@ -356,6 +356,15 @@ static constexpr __device__ int ggml_cuda_mmq_get_nthreads(ggml_type type, int J
 }
 
 static constexpr __device__ int ggml_cuda_mmq_get_occupancy(ggml_type type, int J, bool fallback, ggml_prec prec_src1) {
+#if defined(VOLTA_MMA_AVAILABLE)
+    // Volta m8n8k4 k-quant kernels (I=128, nthreads=256) fit 2 blocks/SM (<=128 regs/thread)
+    // for J <= 64 when guided via launch_bounds, doubling active warps/SM from 8 to 16.
+    if (!fallback && J <= 64 &&
+            (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+             type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS)) {
+        return 2;
+    }
+#endif
     return ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).occupancy;
 }
 

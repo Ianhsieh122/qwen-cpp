@@ -5142,6 +5142,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_IQ4_NL) {
                     return true;
                 }
+                if (src0_type == GGML_TYPE_IQ4_NL && src1_type == GGML_TYPE_F32) {
+                    return true;
+                }
+                if (src1_type == GGML_TYPE_F32 &&
+                        (src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K ||
+                         src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K ||
+                         src0_type == GGML_TYPE_Q6_K || src0_type == GGML_TYPE_IQ4_XS) &&
+                        ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
+                    return true;
+                }
                 if (src0_type == GGML_TYPE_F32 && src1_type == GGML_TYPE_I32) {
                     return true;
                 }
@@ -5278,8 +5288,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             }
         }
         case GGML_OP_SSM_CONV: {
-            // assumes d_inner % threads == 0
-            return op->src[0]->ne[1] % 128 == 0;
+            // assumes d_inner % threads == 0 and smem fits in 48 KB for long-token tiles
+            const int64_t nc  = op->src[1]->ne[0];
+            const int32_t dil = op->op_params[0] > 0 ? op->op_params[0] : 1;
+            const bool nc_ok  = nc == 2 || nc == 3 || nc == 4 || nc == 5 || nc == 7 || nc == 9 || nc == 15;
+            const size_t smem_bytes = 128ull * (size_t) ((nc - 1) * dil + 32) * sizeof(float);
+            return op->src[0]->ne[1] % 128 == 0 && nc_ok && dil >= 1 && smem_bytes <= 48 * 1024;
         }
         case GGML_OP_CONT:
             return true;
@@ -5632,6 +5646,7 @@ static __global__ void ggml_cuda_fill_causal_mask_f16_vec8_kernel(
         uint4 * __restrict__ dst8,
         const int32_t p_start,
         const int32_t n_valid,
+        const int32_t divisor,
         const int64_t n_kv8,
         const int64_t row_stride8) {
     const int64_t j8  = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -5640,7 +5655,8 @@ static __global__ void ggml_cuda_fill_causal_mask_f16_vec8_kernel(
         return;
     }
 
-    const int64_t limit_raw = (int64_t) p_start + row + 1;
+    const int64_t raw_pos   = (int64_t) p_start + row + 1;
+    const int64_t limit_raw = divisor > 1 ? (raw_pos > 0 ? raw_pos / divisor : 0) : raw_pos;
     const int64_t limit     = limit_raw < 0 ? 0 : (limit_raw < (int64_t) n_valid ? limit_raw : (int64_t) n_valid);
     const int64_t j0        = j8 * 8;
 
@@ -5664,6 +5680,7 @@ static __global__ void ggml_cuda_fill_causal_mask_f16_scalar_kernel(
         uint16_t * __restrict__ dst,
         const int32_t p_start,
         const int32_t n_valid,
+        const int32_t divisor,
         const int64_t n_kv,
         const int64_t row_stride) {
     const int64_t j   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -5671,17 +5688,18 @@ static __global__ void ggml_cuda_fill_causal_mask_f16_scalar_kernel(
     if (j >= n_kv) {
         return;
     }
-    const int64_t limit_raw = (int64_t) p_start + row + 1;
+    const int64_t raw_pos   = (int64_t) p_start + row + 1;
+    const int64_t limit_raw = divisor > 1 ? (raw_pos > 0 ? raw_pos / divisor : 0) : raw_pos;
     const int64_t limit     = limit_raw < 0 ? 0 : (limit_raw < (int64_t) n_valid ? limit_raw : (int64_t) n_valid);
     dst[row * row_stride + j] = (j < limit) ? 0x0000u : 0xFC00u;
 }
 
-static bool ggml_backend_cuda_fill_causal_mask_f16_async(
-        ggml_backend_t backend, struct ggml_tensor * dst, int32_t p_start, int32_t n_valid) {
+static bool ggml_backend_cuda_fill_causal_mask_f16_div_async(
+        ggml_backend_t backend, struct ggml_tensor * dst, int32_t p_start, int32_t n_valid, int32_t divisor) {
     if (backend == nullptr || dst == nullptr || dst->data == nullptr ||
             dst->type != GGML_TYPE_F16 || !ggml_is_contiguous(dst) ||
             dst->ne[2] != 1 || dst->ne[3] != 1 ||
-            dst->ne[0] <= 0 || dst->ne[1] <= 0) {
+            dst->ne[0] <= 0 || dst->ne[1] <= 0 || divisor < 1) {
         return false;
     }
 
@@ -5699,20 +5717,28 @@ static bool ggml_backend_cuda_fill_causal_mask_f16_async(
         const int64_t n_kv8 = n_kv / 8;
         const dim3 grid((unsigned int) ((n_kv8 + block_x - 1) / block_x), (unsigned int) n_rows, 1);
         ggml_cuda_fill_causal_mask_f16_vec8_kernel<<<grid, block_x, 0, stream>>>(
-            (uint4 *) dst->data, p_start, n_valid_clamped, n_kv8, row_stride / 8);
+            (uint4 *) dst->data, p_start, n_valid_clamped, divisor, n_kv8, row_stride / 8);
     } else {
         const dim3 grid((unsigned int) ((n_kv + block_x - 1) / block_x), (unsigned int) n_rows, 1);
         ggml_cuda_fill_causal_mask_f16_scalar_kernel<<<grid, block_x, 0, stream>>>(
-            (uint16_t *) dst->data, p_start, n_valid_clamped, n_kv, row_stride);
+            (uint16_t *) dst->data, p_start, n_valid_clamped, divisor, n_kv, row_stride);
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
+}
+
+static bool ggml_backend_cuda_fill_causal_mask_f16_async(
+        ggml_backend_t backend, struct ggml_tensor * dst, int32_t p_start, int32_t n_valid) {
+    return ggml_backend_cuda_fill_causal_mask_f16_div_async(backend, dst, p_start, n_valid, 1);
 }
 
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_fill_causal_mask_f16_async") == 0) {
         return (void *)ggml_backend_cuda_fill_causal_mask_f16_async;
+    }
+    if (strcmp(name, "ggml_backend_fill_causal_mask_f16_div_async") == 0) {
+        return (void *)ggml_backend_cuda_fill_causal_mask_f16_div_async;
     }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;

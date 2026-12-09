@@ -200,55 +200,69 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int half_w  = threadIdx.x / 16;
         const int tid_qp  = threadIdx.x % 4;
 
-        const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
-        const int c_b = half_w * 4 + tid_qp;
+        const int i_a    = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+        const int c_b    = half_w * 4 + tid_qp;
+        const int i_out0 = i_base + qp_row * 8 + half_w * 4 + (tid_qp & 1);
+        const int i_out1 = i_out0 + 2;
+        const int c0_out = qp_k * 4 + (tid_qp & 2);
+        const int k_int_base = qp_k * 4;
 
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_TILE_NE_K/2) {
+            const int k0 = k00 + k01;
+            const int * v_a = &x_qs[i_a * (2*MMQ_TILE_NE_K + 1) + k0];
+            const int yb0 = (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1);
+
+            // Process one 32-element sub-block across all J/8 strips to reuse unpacked A (only 8 regs)
+            // while staying well below Volta's 128-register/thread 2-block/SM occupancy threshold.
 #pragma unroll
-        for (int j0 = 0; j0 < J; j0 += 8) {
-            const int j_b = j0 + c_b;
-
-            for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += MMQ_TILE_NE_K/2) {
-                const int k0 = k00 + k01;
-                const int * v_a = &x_qs[i_a * (2*MMQ_TILE_NE_K + 1) + k0];
-
-                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
+            for (int sub = 0; sub < 2; ++sub) {
+                half2 a0[4], a1[4];
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    // Block sub is 32 K elements == 8 tile words; this lane owns its qp_k half.
-                    const int k_int_base = qp_k * 4;
-                    const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
-                    const int yb = (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1) + sub;
-
-                    float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-                    for (int s = 0; s < 4; ++s) {
-                        half2 a0, a1, b0, b1;
-                        ggml_cuda_volta_unpack_q8_4(v_a[8 * sub + k_int_base + s], a0, a1);
-                        ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
-                        ggml_cuda_volta_mma_m8n8k4(c_sub, a0, a1, b0, b1);
-                    }
-
-                    // acc[l] holds column c_d(l) = (tid_qp & 2) + (l & 5) of C row i_out(l & 3).
-#pragma unroll
-                    for (int l = 0; l < 8; ++l) {
-                        const int c_d = (tid_qp & 2) + (l & 5);
-                        const int i_l = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
-                        const float df = x_df[i_l*(2*MMQ_TILE_NE_K/QI8_0) + i_l/(QI8_0/2) + k0/QI8_0 + sub];
-                        acc[l] += c_sub[l] * (y_df[(j0 + c_d) * MMQ_TILE_Y_K + yb] * df);
-                    }
+                for (int s = 0; s < 4; ++s) {
+                    ggml_cuda_volta_unpack_q8_4(v_a[8 * sub + k_int_base + s], a0[s], a1[s]);
                 }
 
-                // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8).
-#pragma unroll
-                for (int l = 0; l < 4; ++l) {
-                    const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
-                    const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
-                    const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
-                    const float dot_sum = mine + recv;
+                const float df_r0 = x_df[i_out0*(2*MMQ_TILE_NE_K/QI8_0) + i_out0/(QI8_0/2) + k0/QI8_0 + sub];
+                const float df_r1 = x_df[i_out1*(2*MMQ_TILE_NE_K/QI8_0) + i_out1/(QI8_0/2) + k0/QI8_0 + sub];
+                const int   yb    = yb0 + sub;
 
-                    sum[(j0 / 8) * 4 + l] += dot_sum;
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += 8) {
+                    const int j_b = j0 + c_b;
+                    const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
+
+                    int ub[4];
+                    if constexpr (J % 4 == 0) {
+                        const int4 v = *reinterpret_cast<const int4 *>(u_b);
+                        ub[0] = v.x; ub[1] = v.y; ub[2] = v.z; ub[3] = v.w;
+                    } else {
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            ub[s] = u_b[s];
+                        }
+                    }
+
+                    float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        half2 b0, b1;
+                        ggml_cuda_volta_unpack_q8_4(ub[s], b0, b1);
+                        ggml_cuda_volta_mma_m8n8k4(c_sub, a0[s], a1[s], b0, b1);
+                    }
+
+                    // Reduce across qp_k first so each thread only loads its 2 owned columns' y_df.
+                    const float d_c0 = y_df[(j0 + c0_out + 0) * MMQ_TILE_Y_K + yb];
+                    const float d_c1 = y_df[(j0 + c0_out + 1) * MMQ_TILE_Y_K + yb];
+
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const float mine    = (qp_k == 0) ? c_sub[l]     : c_sub[l + 4];
+                        const float other   = (qp_k == 0) ? c_sub[l + 4] : c_sub[l];
+                        const float dot_sub = mine + __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+                        const float d_b     = (l & 1) ? d_c1 : d_c0;
+                        const float df_r    = (l & 2) ? df_r1 : df_r0;
+                        sum[(j0 / 8) * 4 + l] += dot_sub * (d_b * df_r);
+                    }
                 }
             }
         }
@@ -1076,89 +1090,87 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int tid_qp  = threadIdx.x % 4;
 
     // Row index in tile_x loaded by this thread for matrix A (m8n8k4 row-major):
-    const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+    const int i_a    = i_base + qp_row * 8 + half_w * 4 + tid_qp;
     // Column offset within an 8-column block j0 loaded by this thread for matrix B (m8n8k4 col-major):
-    const int c_b = half_w * 4 + tid_qp;
+    const int c_b    = half_w * 4 + tid_qp;
+    const int i_out0 = i_base + qp_row * 8 + half_w * 4 + (tid_qp & 1);
+    const int i_out1 = i_out0 + 2;
+    const int c0_out = qp_k * 4 + (tid_qp & 2);
+    const int k_int_base = qp_k * 4;
 
-    const float2 dm_a = __half22float2(x_dm[i_a]);
+    // Hoist per-row super-block scale/min once outside both k01 and j0 loops.
+    const float2 dm_out0 = __half22float2(x_dm[i_out0]);
+    const float2 dm_out1 = __half22float2(x_dm[i_out1]);
 
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+        const uint8_t * sc_a = (const uint8_t *) &x_sc[i_a * (MMQ_TILE_NE_K/8) + i_a/8 + k0/32] + 2*(k01/16);
+        const int * v_a = &x_qs[i_a * (MMQ_TILE_NE_K + 1) + k0/2];
+        const uint8_t * sc_out0 = (const uint8_t *) &x_sc[i_out0 * (MMQ_TILE_NE_K/8) + i_out0/8 + k0/32] + 2*(k01/16);
+        const uint8_t * sc_out1 = (const uint8_t *) &x_sc[i_out1 * (MMQ_TILE_NE_K/8) + i_out1/8 + k0/32] + 2*(k01/16);
+
+        // Process one 32-element sub-block across all J/8 strips: reuses unpacked A (only 8 regs)
+        // and keeps register count <= 128 on Volta for 2 blocks/SM (16 warps/SM) occupancy.
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += 8) {
-        const int j_b = j0 + c_b;
+        for (int sub = 0; sub < 2; ++sub) {
+            const int   shift = 4 * sub;
+            const half2 sc_h2 = __float2half2_rn((float) sc_a[sub]);
+            const half2 dummy = make_half2(0.0f, 0.0f);
 
-        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
-            const int k0 = k00 + k01;
-            const uint8_t * sc_a = (const uint8_t *) &x_sc[i_a * (MMQ_TILE_NE_K/8) + i_a/8 + k0/32] + 2*(k01/16);
-            const int * v_a = &x_qs[i_a * (MMQ_TILE_NE_K + 1) + k0/2];
-
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
+            half2 a0[4], a1[4];
 #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int shift = 4 * sub;
-                const half2 sc_h2 = __float2half2_rn((float)sc_a[sub]);
-                const half2 dummy = make_half2(0.0f, 0.0f);
-
-                // Each sub-block has 32 elements = 8 ints.
-                // qp_k == 0 processes ints 0..3 (16 elements = 4 m8n8k4 steps of k=4);
-                // qp_k == 1 processes ints 4..7 (16 elements = 4 m8n8k4 steps of k=4).
-                const int k_int_base = qp_k * 4;
-                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
-
-                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    half2 a0, a1, b0, b1;
-                    ggml_cuda_volta_unpack_q4_4_scaled(v_a[k_int_base + s], shift, sc_h2, dummy, a0, a1);
-                    ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
-
-                    const int & a0_i = reinterpret_cast<const int &>(a0);
-                    const int & a1_i = reinterpret_cast<const int &>(a1);
-                    const int & b0_i = reinterpret_cast<const int &>(b0);
-                    const int & b1_i = reinterpret_cast<const int &>(b1);
-
-                    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
-                        "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
-                        "{%0, %1, %2, %3, %4, %5, %6, %7};"
-                        : "+f"(c_sub[0]), "+f"(c_sub[1]), "+f"(c_sub[2]), "+f"(c_sub[3]),
-                          "+f"(c_sub[4]), "+f"(c_sub[5]), "+f"(c_sub[6]), "+f"(c_sub[7])
-                        : "r"(a0_i), "r"(a1_i), "r"(b0_i), "r"(b1_i));
-                }
-
-                // Scale each column c_d(l) = (tid_qp & 2) + (l & 5) by d_B(j0 + c_d, sub):
-#pragma unroll
-                for (int l = 0; l < 8; ++l) {
-                    const int c_d = (tid_qp & 2) + (l & 5);
-                    const float d_b = __low2float(y_ds[(j0 + c_d) * MMQ_TILE_Y_K + k01/QI8_1 + sub]);
-                    acc[l] += c_sub[l] * d_b;
-                }
+            for (int s = 0; s < 4; ++s) {
+                ggml_cuda_volta_unpack_q4_4_scaled(v_a[k_int_base + s], shift, sc_h2, dummy, a0[s], a1[s]);
             }
 
-            // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8):
-            // Threads with qp_k == 0 keep columns 0..3 (l = 0..3);
-            // Threads with qp_k == 1 keep columns 4..7 (l = 4..7).
+            const float dm_smin0 = dm_out0.y * (float) sc_out0[8 + sub];
+            const float dm_smin1 = dm_out1.y * (float) sc_out1[8 + sub];
+            const int   ky_ds    = k01 / QI8_1 + sub;
+
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
-                const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
-                const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
-                const float dot_sum = mine + recv;
+            for (int j0 = 0; j0 < J; j0 += 8) {
+                const int j_b = j0 + c_b;
+                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
 
-                const int i_out = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
-                const int j_out = j0 + qp_k * 4 + (tid_qp & 2) + (l & 1);
+                int ub[4];
+                if constexpr (J % 4 == 0) {
+                    const int4 v = *reinterpret_cast<const int4 *>(u_b);
+                    ub[0] = v.x; ub[1] = v.y; ub[2] = v.z; ub[3] = v.w;
+                } else {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        ub[s] = u_b[s];
+                    }
+                }
 
-                const float2 dm_out = __half22float2(x_dm[i_out]);
-                const uint8_t * sc_out = (const uint8_t *) &x_sc[i_out * (MMQ_TILE_NE_K/8) + i_out/8 + k0/32] + 2*(k01/16);
-                const half2 ds0 = y_ds[j_out * MMQ_TILE_Y_K + k01/QI8_1 + 0];
-                const half2 ds1 = y_ds[j_out * MMQ_TILE_Y_K + k01/QI8_1 + 1];
-                const float min_term = dm_out.y * (sc_out[8] * __high2float(ds0) + sc_out[9] * __high2float(ds1));
+                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    half2 b0, b1;
+                    ggml_cuda_volta_unpack_q8_4(ub[s], b0, b1);
+                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0[s], a1[s], b0, b1);
+                }
 
-                sum[(j0 / 8) * 4 + l] += dm_out.x * dot_sum - min_term;
+                // Reduce across qp_k first so each thread only loads its 2 owned columns' y_ds.
+                const half2 ds_c0 = y_ds[(j0 + c0_out + 0) * MMQ_TILE_Y_K + ky_ds];
+                const half2 ds_c1 = y_ds[(j0 + c0_out + 1) * MMQ_TILE_Y_K + ky_ds];
+                const float2 f_c0 = __half22float2(ds_c0);
+                const float2 f_c1 = __half22float2(ds_c1);
+
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const float mine    = (qp_k == 0) ? c_sub[l]     : c_sub[l + 4];
+                    const float other   = (qp_k == 0) ? c_sub[l + 4] : c_sub[l];
+                    const float dot_sub = mine + __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+
+                    const float dm_x    = (l & 2) ? dm_out1.x : dm_out0.x;
+                    const float dm_smin = (l & 2) ? dm_smin1  : dm_smin0;
+                    const float2 f_ds   = (l & 1) ? f_c1      : f_c0;
+                    sum[(j0 / 8) * 4 + l] += dm_x * (dot_sub * f_ds.x) - dm_smin * f_ds.y;
+                }
             }
         }
     }
-    GGML_UNUSED(dm_a);
 #else
 // #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR4_K*VDR_Q4_K_Q8_1_MMQ) {
@@ -1212,67 +1224,78 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int tid_qp  = threadIdx.x % 4;
 
     // Row index in tile_x loaded by this thread for matrix A (m8n8k4 row-major):
-    const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+    const int i_a    = i_base + qp_row * 8 + half_w * 4 + tid_qp;
     // Column offset within an 8-column block j0 loaded by this thread for matrix B (m8n8k4 col-major):
-    const int c_b = half_w * 4 + tid_qp;
+    const int c_b    = half_w * 4 + tid_qp;
+    const int i_out0 = i_base + qp_row * 8 + half_w * 4 + (tid_qp & 1);
+    const int i_out1 = i_out0 + 2;
+    const int c0_out = qp_k * 4 + (tid_qp & 2);
+    const int k_int_base = qp_k * 4;
+
+    const float2 dm_out0 = __half22float2(x_dm[i_out0]);
+    const float2 dm_out1 = __half22float2(x_dm[i_out1]);
+
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+        const uint8_t * sc_a = ((const uint8_t *) &x_sc[i_a * (MMQ_TILE_NE_K/8) + i_a/8 + k0/32]) + 2*(k01/16);
+        const int * v_a = &x_qs[i_a * (2*MMQ_TILE_NE_K + 1) + k0];
+        const uint8_t * sc_out0 = ((const uint8_t *) &x_sc[i_out0 * (MMQ_TILE_NE_K/8) + i_out0/8 + k0/32]) + 2*(k01/16);
+        const uint8_t * sc_out1 = ((const uint8_t *) &x_sc[i_out1 * (MMQ_TILE_NE_K/8) + i_out1/8 + k0/32]) + 2*(k01/16);
 
 #pragma unroll
-    for (int j0 = 0; j0 < J; j0 += 8) {
-        const int j_b = j0 + c_b;
+        for (int sub = 0; sub < 2; ++sub) {
+            const half2 sc_h2 = __float2half2_rn((float) sc_a[sub]);
 
-        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR5_K*VDR_Q5_K_Q8_1_MMQ) {
-            const int k0 = k00 + k01;
-            const uint8_t * sc_a = ((const uint8_t *) &x_sc[i_a * (MMQ_TILE_NE_K/8) + i_a/8 + k0/32]) + 2*(k01/16);
-            const int * v_a = &x_qs[i_a * (2*MMQ_TILE_NE_K + 1) + k0];
-
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
+            half2 a0[4], a1[4];
 #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                // Block sub is 32 K elements == 8 tile words; this lane owns its qp_k half.
-                const half2 sc_h2 = __float2half2_rn((float) sc_a[sub]);
-                const int k_int_base = qp_k * 4;
-                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
-
-                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    half2 a0, a1, b0, b1;
-                    ggml_cuda_volta_unpack_q5_4_scaled(v_a[8 * sub + k_int_base + s], sc_h2, a0, a1);
-                    ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
-                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0, a1, b0, b1);
-                }
-
-                // Scale each column c_d(l) = (tid_qp & 2) + (l & 5) by d_B(j0 + c_d, sub):
-#pragma unroll
-                for (int l = 0; l < 8; ++l) {
-                    const int c_d = (tid_qp & 2) + (l & 5);
-                    const float d_b = __low2float(y_ds[(j0 + c_d) * MMQ_TILE_Y_K + k01/QI8_1 + sub]);
-                    acc[l] += c_sub[l] * d_b;
-                }
+            for (int s = 0; s < 4; ++s) {
+                ggml_cuda_volta_unpack_q5_4_scaled(v_a[8 * sub + k_int_base + s], sc_h2, a0[s], a1[s]);
             }
 
-            // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8):
-            // Threads with qp_k == 0 keep columns 0..3 (l = 0..3);
-            // Threads with qp_k == 1 keep columns 4..7 (l = 4..7).
+            const float dm_smin0 = dm_out0.y * (float) sc_out0[8 + sub];
+            const float dm_smin1 = dm_out1.y * (float) sc_out1[8 + sub];
+            const int   ky_ds    = k01 / QI8_1 + sub;
+
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
-                const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
-                const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
-                const float dot_sum = mine + recv;
+            for (int j0 = 0; j0 < J; j0 += 8) {
+                const int j_b = j0 + c_b;
+                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
 
-                const int i_out = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
-                const int j_out = j0 + qp_k * 4 + (tid_qp & 2) + (l & 1);
+                int ub[4];
+                if constexpr (J % 4 == 0) {
+                    const int4 v = *reinterpret_cast<const int4 *>(u_b);
+                    ub[0] = v.x; ub[1] = v.y; ub[2] = v.z; ub[3] = v.w;
+                } else {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        ub[s] = u_b[s];
+                    }
+                }
 
-                const float2 dm_out = __half22float2(x_dm[i_out]);
-                const uint8_t * sc_out = ((const uint8_t *) &x_sc[i_out * (MMQ_TILE_NE_K/8) + i_out/8 + k0/32]) + 2*(k01/16);
-                const half2 ds0 = y_ds[j_out * MMQ_TILE_Y_K + k01/QI8_1 + 0];
-                const half2 ds1 = y_ds[j_out * MMQ_TILE_Y_K + k01/QI8_1 + 1];
-                const float min_term = dm_out.y * (sc_out[8] * __high2float(ds0) + sc_out[9] * __high2float(ds1));
+                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    half2 b0, b1;
+                    ggml_cuda_volta_unpack_q8_4(ub[s], b0, b1);
+                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0[s], a1[s], b0, b1);
+                }
 
-                sum[(j0 / 8) * 4 + l] += dm_out.x * dot_sum - min_term;
+                const half2 ds_c0 = y_ds[(j0 + c0_out + 0) * MMQ_TILE_Y_K + ky_ds];
+                const half2 ds_c1 = y_ds[(j0 + c0_out + 1) * MMQ_TILE_Y_K + ky_ds];
+                const float2 f_c0 = __half22float2(ds_c0);
+                const float2 f_c1 = __half22float2(ds_c1);
+
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const float mine    = (qp_k == 0) ? c_sub[l]     : c_sub[l + 4];
+                    const float other   = (qp_k == 0) ? c_sub[l + 4] : c_sub[l];
+                    const float dot_sub = mine + __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+
+                    const float dm_x    = (l & 2) ? dm_out1.x : dm_out0.x;
+                    const float dm_smin = (l & 2) ? dm_smin1  : dm_smin0;
+                    const float2 f_ds   = (l & 1) ? f_c1      : f_c0;
+                    sum[(j0 / 8) * 4 + l] += dm_x * (dot_sub * f_ds.x) - dm_smin * f_ds.y;
+                }
             }
         }
     }
@@ -1313,14 +1336,6 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int   * y_qs = (const int   *) y + 4;
     const float * y_df = (const float *) y;
 
-    // Row base scales are invariant over the k01 and j0 loops; load once to registers
-    float x_df_reg[I / warp_size];
-#pragma unroll
-    for (int i0 = 0; i0 < I; i0 += warp_size) {
-        const int i = i0 + threadIdx.x;
-        x_df_reg[i0 / warp_size] = x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K];
-    }
-
 #if defined(VOLTA_MMA_AVAILABLE)
     // Volta sm_70 Tensor Core (mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32) Q6_K x Q8_1 kernel.
     // Same warp geometry as the Q4_K kernel below (A row i_a, C rows i_out(l), columns (tid_qp & 2)
@@ -1338,65 +1353,85 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     const int half_w  = threadIdx.x / 16;
     const int tid_qp  = threadIdx.x % 4;
 
-    const int i_a = i_base + qp_row * 8 + half_w * 4 + tid_qp;
-    const int c_b = half_w * 4 + tid_qp;
+    const int i_a    = i_base + qp_row * 8 + half_w * 4 + tid_qp;
+    const int c_b    = half_w * 4 + tid_qp;
+    const int i_out0 = i_base + qp_row * 8 + half_w * 4 + (tid_qp & 1);
+    const int i_out1 = i_out0 + 2;
+    const int c0_out = qp_k * 4 + (tid_qp & 2);
+    const int k_int_base = qp_k * 4;
 
-    GGML_UNUSED(x_df_reg);
+    // Hoist per-row super-block scale once outside both loops.
+    const float df_out0 = x_df[i_out0*(MMQ_TILE_NE_K/QI6_K) + i_out0/QI6_K];
+    const float df_out1 = x_df[i_out1*(MMQ_TILE_NE_K/QI6_K) + i_out1/QI6_K];
 
-#pragma unroll
-    for (int j0 = 0; j0 < J; j0 += 8) {
-        const int j_b = j0 + c_b;
-
-        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
-            const int k0 = k00 + k01;
-            const int * v_a = &x_qs[i_a * (QR6_K*MMQ_TILE_NE_K + 1) + k0];
-
-            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-
-#pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                // Block sub is 32 K elements == 8 tile words; this lane owns its qp_k half, which is
-                // exactly one Q6_K 16-element sub-block, i.e. one scale byte per row.
-                const int k_int_base = qp_k * 4;
-                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
-                const int yb = (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1) + sub;
-
-                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
+        const int k0 = k00 + k01;
+        const int * v_a = &x_qs[i_a * (QR6_K*MMQ_TILE_NE_K + 1) + k0];
+        const int yb0 = (k0/QI8_1) % (MMQ_TILE_NE_K/QI8_1);
+        const int8_t * sc6_row0 = (const int8_t *) &x_sc[i_out0 * (MMQ_TILE_NE_K/8) + i_out0/8 + k0/16];
+        const int8_t * sc6_row1 = (const int8_t *) &x_sc[i_out1 * (MMQ_TILE_NE_K/8) + i_out1/8 + k0/16];
 
 #pragma unroll
-                for (int s = 0; s < 4; ++s) {
-                    half2 a0, a1, b0, b1;
-                    ggml_cuda_volta_unpack_q8_4(v_a[8 * sub + k_int_base + s], a0, a1);
-                    ggml_cuda_volta_unpack_q8_4(u_b[s], b0, b1);
-                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0, a1, b0, b1);
-                }
-
-                // acc[l] holds column c_d(l) = (tid_qp & 2) + (l & 5) of C row i_out(l & 3).
+        for (int sub = 0; sub < 2; ++sub) {
+            half2 a0[4], a1[4];
 #pragma unroll
-                for (int l = 0; l < 8; ++l) {
-                    const int c_d  = (tid_qp & 2) + (l & 5);
-                    const int i_l  = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
-                    const int8_t * sc6_row = (const int8_t *) &x_sc[i_l * (MMQ_TILE_NE_K/8) + i_l/8 + k0/16];
-                    const float sc6 = (float) sc6_row[2 * sub + qp_k];
-                    acc[l] += c_sub[l] * (y_df[(j0 + c_d) * MMQ_TILE_Y_K + yb] * sc6);
-                }
+            for (int s = 0; s < 4; ++s) {
+                ggml_cuda_volta_unpack_q8_4(v_a[8 * sub + k_int_base + s], a0[s], a1[s]);
             }
 
-            // Reduce across qp_k = 0 and qp_k = 1 (partner lane = threadIdx.x ^ 8).
+            const float sc6_r0 = (float) sc6_row0[2 * sub + qp_k];
+            const float sc6_r1 = (float) sc6_row1[2 * sub + qp_k];
+            const int   yb     = yb0 + sub;
+
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const float mine  = (qp_k == 0) ? acc[l]     : acc[l + 4];
-                const float other = (qp_k == 0) ? acc[l + 4] : acc[l];
-                const float recv  = __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
-                const float dot_sum = mine + recv;
+            for (int j0 = 0; j0 < J; j0 += 8) {
+                const int j_b = j0 + c_b;
+                const int * u_b = &y_qs[j_b * MMQ_TILE_Y_K + k01 + 8 * sub + k_int_base];
 
-                const int i_out = i_base + qp_row * 8 + half_w * 4 + (l & 2) + (tid_qp & 1);
+                int ub[4];
+                if constexpr (J % 4 == 0) {
+                    const int4 v = *reinterpret_cast<const int4 *>(u_b);
+                    ub[0] = v.x; ub[1] = v.y; ub[2] = v.z; ub[3] = v.w;
+                } else {
+#pragma unroll
+                    for (int s = 0; s < 4; ++s) {
+                        ub[s] = u_b[s];
+                    }
+                }
 
-                sum[(j0 / 8) * 4 + l] += x_df[i_out*(MMQ_TILE_NE_K/QI6_K) + i_out/QI6_K] * dot_sum;
+                float c_sub[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    half2 b0, b1;
+                    ggml_cuda_volta_unpack_q8_4(ub[s], b0, b1);
+                    ggml_cuda_volta_mma_m8n8k4(c_sub, a0[s], a1[s], b0, b1);
+                }
+
+                // Scale by per-qp_k sc6 before shuffle, then multiply by owned column y_df (only 2 loads).
+                const float d_c0 = y_df[(j0 + c0_out + 0) * MMQ_TILE_Y_K + yb];
+                const float d_c1 = y_df[(j0 + c0_out + 1) * MMQ_TILE_Y_K + yb];
+
+#pragma unroll
+                for (int l = 0; l < 4; ++l) {
+                    const float sc6     = (l & 2) ? sc6_r1 : sc6_r0;
+                    const float mine    = ((qp_k == 0) ? c_sub[l]     : c_sub[l + 4]) * sc6;
+                    const float other   = ((qp_k == 0) ? c_sub[l + 4] : c_sub[l])     * sc6;
+                    const float dot_sub = mine + __shfl_xor_sync(0xFFFFFFFF, other, 8, 32);
+                    const float d_b     = (l & 1) ? d_c1 : d_c0;
+                    const float df_out  = (l & 2) ? df_out1 : df_out0;
+                    sum[(j0 / 8) * 4 + l] += df_out * (dot_sub * d_b);
+                }
             }
         }
     }
 #else
+    // Row base scales are invariant over the k01 and j0 loops; load once to registers
+    float x_df_reg[I / warp_size];
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += warp_size) {
+        const int i = i0 + threadIdx.x;
+        x_df_reg[i0 / warp_size] = x_df[i*(MMQ_TILE_NE_K/QI6_K) + i/QI6_K];
+    }
 #pragma unroll
     for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR6_K*VDR_Q6_K_Q8_1_MMQ) {
         const int k0 = k00 + k01;

@@ -1012,10 +1012,56 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
-        fill_mask((ggml_fp16_t *) pool_mask->data);
+    // Single-sequence contiguous rank order with F16 pool_mask can be generated directly on GPU
+    // without materializing or copying the [n_pool, n_tokens] mask over PCIe.
+    bool    can_gpu_pool_mask = false;
+    int32_t gpu_p_start       = 0;
+    int32_t gpu_n_valid       = 0;
+    if (pool_mask->type == GGML_TYPE_F16 && by_order && n_tokens > 0 && kpool > 0) {
+        const llama_seq_id s0 = ubatch->seq_id[0][0];
+        if (seq_pool_start[s0] == 0) {
+            bool contiguous = true;
+            const int64_t r0 = rank[0];
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                if (ubatch->seq_id[i][0] != s0 || rank[i] != r0 + (int64_t) i) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (contiguous && r0 >= 0 && r0 <= INT32_MAX - (int64_t) n_tokens) {
+                can_gpu_pool_mask = true;
+                gpu_p_start       = (int32_t) r0;
+                gpu_n_valid       = (int32_t) lay.seqs[s0].pools.size();
+            }
+        }
+    }
+
+    if (can_gpu_pool_mask) {
+        pool_mask->op_params[0] = GGML_CAUSAL_MASK_MAGIC;
+        pool_mask->op_params[1] = gpu_p_start;
+        pool_mask->op_params[2] = gpu_n_valid;
+        pool_mask->op_params[3] = 0;
+        pool_mask->op_params[4] = (int32_t) kpool;
+
+        if (gm != nullptr) {
+            const llama_seq_id s0 = ubatch->seq_id[0][0];
+            const uint32_t     np = (uint32_t) lay.seqs[s0].pools.size();
+            for (uint32_t i = 0; i < n_tokens; ++i) {
+                const uint32_t nv  = std::min(np, (uint32_t) ((rank[i] + 1) / kpool));
+                const uint32_t nvc = std::min(nv, n_top);
+                float * grow = gm + (size_t) i*n_sel;
+                std::fill(grow,                      grow + (size_t) nvc*kpool,   0.0f);
+                std::fill(grow + (size_t) nvc*kpool, grow + (size_t) n_top*kpool, -INFINITY);
+            }
+        }
     } else {
-        fill_mask((float *) pool_mask->data);
+        pool_mask->op_params[0] = 0;
+        pool_mask->op_params[4] = 0;
+        if (pool_mask->type == GGML_TYPE_F16) {
+            fill_mask((ggml_fp16_t *) pool_mask->data);
+        } else {
+            fill_mask((float *) pool_mask->data);
+        }
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;
