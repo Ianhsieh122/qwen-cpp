@@ -9,7 +9,10 @@ param(
     [switch]$StdQuantIteration = $false,
     [switch]$AllTests = $false,
     [switch]$SkipStage = $false,
-    [switch]$ConfigureOnly = $false
+    [switch]$ConfigureOnly = $false,
+    [switch]$EnableKvarn = $false,
+    [string]$FaQuants = "f16-f16;q8_0-q8_0;q4_0-q4_0;q4_1-q4_1;q8_0-q4_0",
+    [switch]$BuildExamples = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,13 +79,14 @@ $commonFlags = @(
     "-DGGML_CUDA=ON",
     "-DGGML_CCACHE=OFF",
     "-DGGML_CUDA_FA_ALL_QUANTS=OFF",
-    "-DGGML_CUDA_KVARN=ON",
+    "-DGGML_CUDA_KVARN=$(if ($EnableKvarn) { 'ON' } else { 'OFF' })",
+    "-DGGML_CUDA_FA_QUANTS=$FaQuants",
     "-DGGML_CUDA_CCCL_VERSION=v3.4.3",
     "-DGGML_NATIVE=ON",
     "-DGGML_BACKEND_DL=OFF",
     "-DGGML_RPC=OFF",
     "-DLLAMA_BUILD_BORINGSSL=OFF",
-    "-DLLAMA_BUILD_EXAMPLES=ON",
+    "-DLLAMA_BUILD_EXAMPLES=$(if ($BuildExamples) { 'ON' } else { 'OFF' })",
     "-DLLAMA_BUILD_TESTS=$(if ($AllTests) { 'ON' } else { 'OFF' })",
     "-DLLAMA_BUILD_SERVER=ON",
     "-DLLAMA_BUILD_TOOLS=ON",
