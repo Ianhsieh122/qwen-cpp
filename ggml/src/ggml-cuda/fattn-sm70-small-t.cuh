@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // Volta (sm_70) native 8-warp key-split small-T FlashAttention for D=256.
 // Consumes F16, Q8_0, and Q4_0 K/V caches directly (zero full-KV F16 materialization)

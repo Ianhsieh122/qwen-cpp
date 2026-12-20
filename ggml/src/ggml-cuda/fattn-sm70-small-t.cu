@@ -706,7 +706,7 @@ static void launch_sm70_small_t_case(ggml_backend_cuda_context & ctx, ggml_tenso
         const dim3 blocks_num_combine(ne01, ne02, ne03);
         const size_t nbytes_shared_combine = size_t(splits) * sizeof(float2);
         const ggml_cuda_kernel_launch_params launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<D>, launch_params,
+        launch_fattn_combine_results<D>(launch_params,
             dst_tmp.ptr, dst_tmp_meta.ptr, (float *) dst->data,
             body_meta ? (float2 *) body_meta->data : nullptr, splits);
         CUDA_CHECK(cudaGetLastError());
@@ -813,7 +813,7 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     }
     // Genuine safety checks: this kernel has neither an indexed-bias table nor the kv_rows
     // indirection, and it indexes K/V by K->ne[1] only. Both variants have dedicated routes.
-    if (ggml_flash_attn_ext_has_indexed_bias(dst) || !ggml_validate_flash_attn_ext_indexed_bias(dst)) {
+    if (ggml_flash_attn_ext_has_bias(dst)) {
         return false;
     }
     if (dst->src[5] != nullptr && dst->src[5]->type == GGML_TYPE_I32) {

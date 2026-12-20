@@ -667,9 +667,10 @@ int main() {
     {
         server_prompt_cache cache(1, 0);
         server_prompt current = make_prompt({10, 11, 12});
-        auto & ckpt = current.checkpoints.emplace_back();
-        ckpt.n_tokens = 3;
-        ckpt.data_tgt.resize(300*KIB);
+        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        ckpt->n_tokens = 3;
+        ckpt->data_tgt.resize(300*KIB);
+        current.checkpoints.push_back(std::move(ckpt));
 
         size_t standalone = 0;
         bool already_cached = false;

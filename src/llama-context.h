@@ -64,6 +64,8 @@ struct llama_context {
     const llama_model   & get_model()   const;
     const llama_cparams & get_cparams() const;
 
+    bool uses_kv_rows() const { return kv_rows_active; }
+
     ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
@@ -89,6 +91,7 @@ struct llama_context {
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
+    float * get_embeddings_span(int32_t span);
 
     float * get_embeddings_nextn();
     float * get_embeddings_nextn_ith(int32_t i);
@@ -137,6 +140,7 @@ struct llama_context {
     void set_embeddings_layer_inp_tail(uint32_t n_tail);
     void set_embeddings_dflash_inp_f16(const ggml_fp16_t * data, int64_t n_rows);
     void set_embeddings_layer_inp_dev(bool value);
+    bool set_embeddings_layer_inp_attn(bool value);
 
     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
@@ -145,6 +149,8 @@ struct llama_context {
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
+    bool copy_h_nextn_rows(int64_t src_row0, int64_t dst_row0, int64_t n_rows);
+    void set_h_nextn_dst_row(int64_t dst_row);
 
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
@@ -232,6 +238,13 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    llama_test_moe_cache_borrow_info moe_cache_borrow_info(ggml_backend_dev_t dev) const;
+
+    size_t moe_cache_borrow_size(ggml_backend_dev_t dev) const;
+
+    // whether this context allows sched_shared_parent, as the parent or as the child
+    bool sched_shareable() const;
+
     //
     // training
     //
@@ -269,6 +282,13 @@ private:
     uint32_t output_reserve(int32_t n_outputs);
 
     void output_reorder();
+
+    // materialize deferred GPU raw logits into host `logits.data` on demand
+    void materialize_raw_logits_row(int64_t row);
+    void materialize_raw_logits();
+
+    // copy t_embd_span rows to embd_span, see llama_ubatch_get_spans()
+    void output_embd_spans(const llama_ubatch & ubatch, ggml_tensor * t_embd_span);
 
     // map the output row index `i` to batch index
     int64_t output_resolve_row(int32_t i) const;
@@ -324,16 +344,24 @@ private:
         bool   parallel   = false;
         bool   op_offload = false;
 
-        // a scheduler can serve any graph of up to max_nodes nodes
+        // a scheduler grows to fit larger graphs, max_nodes only sizes a new one
         bool can_reuse(const sched_params & other) const {
             return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
+                && op_offload == other.op_offload;
         }
     };
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+
+    // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
+
+    // ctx_parent if the scheduler can allocate its graphs in the compute buffers of the parent, see ggml_backend_sched_new_child
+    llama_context * sched_shared_parent() const;
+
+    // wait until the parent and the other children, which share the compute buffers, are done with them
+    void sched_sync_family();
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
@@ -359,6 +387,7 @@ private:
     const llama_model & model;
 
     llama_cparams cparams;
+    bool kv_rows_active = false;
 
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
@@ -369,7 +398,11 @@ private:
     llama_moe_cache_ptr moe_cache;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
-    buffer_view<float> logits = {nullptr, 0};
+    buffer_view<float>   logits = {nullptr, 0};
+    // deferred raw logits on device when backend sampling skipped eager D2H;
+    // raw_logits_dev_row[j] >= 0 is the row inside raw_logits_dev_tensor, -1 means already in `logits.data`
+    ggml_tensor *        raw_logits_dev_tensor = nullptr;
+    std::vector<int32_t> raw_logits_dev_row;
 
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
@@ -411,6 +444,9 @@ private:
     // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
 
+    // span embeddings output, see llama_get_embeddings_pool_span()
+    std::map<int32_t, std::vector<float>> embd_span;
+
     // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
@@ -427,6 +463,15 @@ private:
     std::vector<swap_info> output_swaps;
 
     ggml_backend_sched_ptr sched;
+
+    // the context passed as llama_context_params::ctx_other, e.g. the target of a draft context, it must outlive this context
+    llama_context * ctx_parent = nullptr;
+
+    // the scheduler is a child of the scheduler of ctx_parent and allocates its graphs in the compute buffers of the parent
+    bool sched_child = false;
+
+    // the contexts whose scheduler is a child of the scheduler of this context
+    std::vector<llama_context *> ctx_children;
 
     sched_params sched_params_cur;
 
@@ -483,6 +528,17 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // Optional second scheduler slot for MTP contexts so small catch-up decodes (n_outputs == 0)
+    // and draft decodes (n_outputs > 0) keep separate allocations/graphs without thrashing.
+    ggml_backend_sched_ptr sched_alt;
+    int                    sched_active_slot      = 1;
+    std::array<bool, 2>    gf_res_slot_active     = { false, false };
+    bool                   sched_synchronized     = true;
+    bool                   sched_alt_synchronized = true;
+
+    // -1 = default host extraction, -2 = skip extraction, >= 0 = async D2D copy into ctx_state_src->h_nextn_dev[row]
+    int64_t                h_nextn_dst_row        = -1;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -506,7 +562,7 @@ private:
     ggml_backend_event_ptr ev_layer_inp_read;
     bool ev_layer_inp_read_recorded = false;
 
-    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
+    // device buffer with the h_nextn rows, F32 [n_embd_nextn, n_batch + n_seq_max]:
     // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
     // ordered with the reader context like the layer input buffer
     ggml_context_ptr        ctx_h_nextn_dev;

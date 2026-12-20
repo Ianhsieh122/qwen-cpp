@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "ggml-cpp.h"
 #include "llama.h"
+#include "../src/llama-ext.h"
 #include "log.h"
 #include "ngram-cache.h"
 #include "ngram-map.h"
@@ -1046,6 +1047,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
+    // when positive, use SWA Bounded Replay
+    // ref: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/main/DeepSeek_V41_Tech_Report.pdf
+    int32_t swa_bound = 0;
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
     {
@@ -1118,6 +1123,16 @@ protected:
 
         const llama_model * model_dft = llama_get_model(ctx_dft);
 
+        const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+
+        {
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            if (is_swa_bounded) {
+                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+            }
+        }
+
         const int32_t n_draft_max = opt.n_draft_max;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
@@ -1186,6 +1201,20 @@ protected:
             }
             LOG_INF("%s: - layer_inp_fp16=%s, swa_skip_tail=%u\n", __func__,
                     use_layer_inp_f16 ? "true" : "false", dflash_swa_tail);
+        }
+
+        // the hidden state the draft was trained on: the layer input (default) or the attention input
+        {
+            char tap[32] = {};
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature_tap", tap, sizeof(tap)) >= 0 &&
+                std::strcmp(tap, "layer_input") != 0) {
+                if (std::strcmp(tap, "attn_input") != 0) {
+                    throw std::runtime_error(std::string("DFlash: unknown target_feature_tap: ") + tap);
+                }
+                if (!llama_set_embeddings_layer_inp_attn(ctx_tgt, true)) {
+                    throw std::runtime_error("DFlash: the draft reads the attention input, which this target does not expose");
+                }
+            }
         }
 
         // the device buffer keeps layers in ascending id order, the fc input expects target_layer_ids order
@@ -1297,10 +1326,24 @@ public:
                 continue;
             }
 
-            // When all draft layers use standard SWA (window W) and positions are monotonic,
-            // only the trailing W tokens can remain unmasked for subsequent draft steps.
-            int32_t offset_start = 0;
-            if (dflash_swa_tail > 0 && n_rows > (int32_t) dflash_swa_tail) {
+            int32_t start_offset = 0;
+            if (swa_bound > 0) {
+                const llama_pos pos_max = batch_in.tokens[i_batch_end[seq_id]].pos[0];
+                start_offset = n_rows;
+                while (start_offset > 0 &&
+                        (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
+                    --start_offset;
+                }
+                if (start_offset > 0) {
+                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                    if (p_last >= 0 && p_first != p_last + 1) {
+                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                    }
+                }
+            } else if (dflash_swa_tail > 0 && n_rows > (int32_t) dflash_swa_tail) {
+                // When all draft layers use standard SWA (window W) and positions are monotonic,
+                // only the trailing W tokens can remain unmasked for subsequent draft steps.
                 const llama_pos p0 = batch_in.tokens[i_batch_beg[seq_id]].pos[0];
                 bool monotonic = true;
                 for (int32_t r = 0; r < n_rows; ++r) {
@@ -1310,11 +1353,10 @@ public:
                     }
                 }
                 if (monotonic) {
-                    offset_start = n_rows - (int32_t) dflash_swa_tail;
+                    start_offset = n_rows - (int32_t) dflash_swa_tail;
                 }
             }
-
-            for (int32_t offset = offset_start; offset < n_rows; offset += n_ubatch) {
+            for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
                 if (use_dev_features) {
@@ -1552,9 +1594,10 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
         // anchor-first DSpark yields a full block_size draft tokens
         // the context state is read back from h_nextn at every injected row
+        // the markov context head returns its draft tokens in h_nextn, so its block logits are not sampled
         init({
             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
-            /* .backend_sampling = */ true,
+            /* .backend_sampling = */ !has_markov_context,
             /* .dev_features     = */ true,
             /* .nextn_masked     = */ !has_markov_context,
         });
@@ -1626,7 +1669,7 @@ public:
             }
 
             // the graph draws the block at the target's temperature, the verifier then does rejection sampling with q
-            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f;
+            sampled[seq_id] = has_markov_context && params.probabilistic && dp.result_q && dp.temp > 0.0f && std::isfinite(dp.temp);
             if (sampled[seq_id] && draw_seed[seq_id] != dp.seed) {
                 draw_seed[seq_id] = dp.seed;
                 // the default seed means random; mixed so it differs from the target's, as in spec_retune
@@ -1648,7 +1691,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1715,6 +1758,17 @@ public:
                 if (result.size() < (size_t) params.n_min) {
                     result.clear();
                     dp.result_q->clear();
+                }
+                continue;
+            } else if (has_markov_context) {
+                // greedy drafts: the tokens the graph drew (argmax), read from h_nextn
+                const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
+                for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+                    result.push_back((llama_token) draws[(size_t) (beg + i) * n_embd_dec]);
+                }
+                if (result.size() < (size_t) params.n_min) {
+                    result.clear();
                 }
                 continue;
             }
@@ -2201,7 +2255,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
-    std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+    mutable std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+    std::vector<bool>                       pending_h_dev_dirty;  // host pending_h newer than device slot
+    mutable std::vector<bool>               pending_h_host_valid; // host pending_h matches device slot
 
     std::vector<int32_t> i_batch_beg;
     std::vector<int32_t> i_batch_end;
@@ -2231,8 +2287,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_dft = this->params.ctx_dft;
         GGML_ASSERT(ctx_tgt && ctx_dft && "MTP requires ctx_tgt and ctx_dft to be set");
 
-        n_embd = llama_model_n_embd_out(llama_get_model(ctx_dft));
-        GGML_ASSERT(n_embd == llama_model_n_embd_out(llama_get_model(ctx_tgt)) &&
+        n_embd = llama_model_n_embd_nextn(llama_get_model(ctx_dft));
+        GGML_ASSERT(n_embd == llama_model_n_embd_nextn(llama_get_model(ctx_tgt)) &&
                 "MTP input row width must match the target h_nextn width");
         n_mtp_layers = std::max(1, (int) llama_model_n_layer_nextn(llama_get_model(ctx_dft)));
 
@@ -2302,6 +2358,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+        pending_h_dev_dirty.assign(n_seq, true);
+        pending_h_host_valid.assign(n_seq, true);
 
         i_last.assign(n_seq, -1);
         i_batch_beg.assign(n_seq, -1);
@@ -2349,6 +2407,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
         std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+        if ((size_t) seq_id < pending_h_dev_dirty.size()) {
+            pending_h_dev_dirty[seq_id] = true;
+        }
+        if ((size_t) seq_id < pending_h_host_valid.size()) {
+            pending_h_host_valid[seq_id] = true;
+        }
         if ((size_t) seq_id < verify_h.size()) {
             verify_h[seq_id].clear();
         }
@@ -2461,8 +2525,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dev_rows) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                    if (i_batch_beg[seq_id] >= 0) {
+                    if (i_batch_beg[seq_id] >= 0 && pending_h_dev_dirty[seq_id]) {
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                        pending_h_dev_dirty[seq_id] = false;
                     }
                 }
                 for (int k = 0; k < n_tokens; ++k) {
@@ -2547,6 +2612,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            if (dev_rows) {
+                // catch-up never reads ctx_dft's h_nextn output
+                llama_set_embeddings_nextn_dst_row(ctx_dft, -2);
+            }
+
             bool ok = true;
             for (int head = 0; head < n_mtp_layers; ++head) {
                 if (chain_heads) {
@@ -2567,6 +2637,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     ok = false;
                     break;
                 }
+            }
+
+            if (dev_rows) {
+                llama_set_embeddings_nextn_dst_row(ctx_dft, -1);
             }
 
             if (use_h_f16) {
@@ -2608,10 +2682,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             const int32_t raw_h_offset = is_mem_shared && !all_rows_output ? i_batch_end[seq_id] : i_batch_beg[seq_id];
 
             if (dev_rows) {
-                // the rows stay on the device until the next target decode, only the pending row comes to the host
+                // Keep pending_h resident on device via fast async D2D copy (zero PCIe traffic).
                 verify_h_rows[seq_id] = raw_h_rows;
                 verify_row0[seq_id] = raw_h_offset;
-                llama_get_embeddings_nextn_rows(ctx_tgt, raw_h_offset + raw_h_rows - 1, 1, pending_h[seq_id].data());
+                if (llama_copy_embeddings_nextn_rows(ctx_tgt, raw_h_offset + raw_h_rows - 1, n_batch_tgt + seq_id, 1)) {
+                    pending_h_dev_dirty[seq_id]  = false;
+                    pending_h_host_valid[seq_id] = false;
+                } else {
+                    llama_get_embeddings_nextn_rows(ctx_tgt, raw_h_offset + raw_h_rows - 1, 1, pending_h[seq_id].data());
+                    pending_h_dev_dirty[seq_id]  = true;
+                    pending_h_host_valid[seq_id] = true;
+                }
                 continue;
             }
 
@@ -2650,6 +2731,17 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // keep track of which sequences are still drafting
         int n_drafting = 0;
         std::vector<bool> drafting(n_seq);
+        llama_seq_id single_seq_id = -1;
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (dparams[seq_id].drafting) {
+                n_drafting++;
+                single_seq_id = seq_id;
+            }
+        }
+
+        const bool use_dev_draft = dev_rows && !chain_heads && !is_mem_shared && n_drafting == 1;
+        const int64_t draft_slot = use_dev_draft ? (n_batch_tgt + (int64_t) n_seq + single_seq_id) : -1;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2658,7 +2750,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
-            n_drafting++;
             drafting[seq_id] = true;
             // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
             if (!params.probabilistic) {
@@ -2676,7 +2767,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (use_dev_draft) {
+                if (pending_h_dev_dirty[seq_id]) {
+                    llama_set_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                    pending_h_dev_dirty[seq_id] = false;
+                }
+                batch.set_embd_state_row(idx, n_batch_tgt + seq_id);
+            } else {
+                if (dev_rows && !pending_h_host_valid[seq_id]) {
+                    llama_get_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
+                    pending_h_host_valid[seq_id] = true;
+                }
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
@@ -2704,6 +2807,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            if (use_dev_draft) {
+                // On the final draft step, skip h_nextn extraction completely; otherwise keep it on device.
+                llama_set_embeddings_nextn_dst_row(ctx_dft, (i + 1 >= params.n_max) ? -2 : draft_slot);
+            }
+
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
@@ -2723,7 +2831,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto * smpl = smpls[seq_id].get();
 
                 const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
-                const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+                const float * h_row = use_dev_draft ? nullptr : llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
 
                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
 
@@ -2778,6 +2886,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int32_t idx = batch.add(id, dp.pos0, seq_id, true);
                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
                     i_last[seq_id] = idx;
+                } else if (use_dev_draft) {
+                    const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
+                    batch.set_embd_state_row(idx, draft_slot);
+                    i_last[seq_id] = idx;
                 } else {
                     const int32_t idx = batch.add(id, dp.pos0 + i + 1, seq_id, true);
                     batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
@@ -2790,6 +2902,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             ++i;
+        }
+
+        if (use_dev_draft) {
+            llama_set_embeddings_nextn_dst_row(ctx_dft, -1);
         }
 
         if (chain_heads) {
@@ -2869,9 +2985,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
         if (dev_rows) {
-            // process() already fetched the last row
+            // process() already copied the last row into pending_slot; update on device if fewer were accepted.
             if (i_h != n_rows - 1) {
-                llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+                if (llama_copy_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, n_batch_tgt + seq_id, 1)) {
+                    pending_h_dev_dirty[seq_id]  = false;
+                    pending_h_host_valid[seq_id] = false;
+                } else {
+                    llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());
+                    pending_h_dev_dirty[seq_id]  = true;
+                    pending_h_host_valid[seq_id] = true;
+                }
             }
             return;
         }
@@ -2882,6 +3005,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq ||
                 pending_h[seq_id].size() != (size_t) n_embd) {
             return false;
+        }
+        if (dev_rows && !pending_h_host_valid[seq_id]) {
+            if (!llama_get_embeddings_nextn_rows(params.ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data())) {
+                return false;
+            }
+            pending_h_host_valid[seq_id] = true;
         }
 
         constexpr uint32_t magic   = 0x3150544d; // MTP1
@@ -2936,12 +3065,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         i_last[seq_id] = -1;
         if (data.empty()) {
             std::fill(pending_h[seq_id].begin(), pending_h[seq_id].end(), 0.0f);
+            pending_h_dev_dirty[seq_id]  = true;
+            pending_h_host_valid[seq_id] = true;
             return true;
         }
 
         constexpr size_t header_size = sizeof(uint32_t) * 3;
         std::memcpy(pending_h[seq_id].data(), data.data() + header_size,
                 (size_t) n_embd * sizeof(float));
+        pending_h_dev_dirty[seq_id]  = true;
+        pending_h_host_valid[seq_id] = true;
         return true;
     }
 
@@ -3819,6 +3952,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     // the MoE cache is only used by the target context
     result.moe_cache_size = 0;
+    result.moe_cache_fit  = false;
 
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types

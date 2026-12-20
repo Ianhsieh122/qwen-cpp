@@ -27,19 +27,17 @@ def main() -> None:
         qwen4exp = qwen4exp_path.read_text(encoding="utf-8")
         qwen4exp_h = (ROOT / "src/models/models.h").read_text(encoding="utf-8")
         for needle in (
-            "LLM_KV_NEXTN_PREDICT_LAYERS",
-            "const bool mtp_only",
+            "nextn_flags(ml, LLM_TENSOR_HC_ATTN_NORM)",
             "LLM_TENSOR_NEXTN_EH_PROJ",
             "LLM_TENSOR_NEXTN_HC_HEAD_NORM",
-            "const int  trunk_flags = mtp_only ? TENSOR_NOT_REQUIRED : 0",
+            "const int trunk_flags = nf.trunk;",
             "load_block(il, trunk_flags)",
             "layer.nextn.hc_head_norm ? layer.nextn.hc_head_norm : model.hc_head_norm",
             "qwen4exp_shared_model",
             "LLM_GRAPH_TYPE_DECODER_MTP",
             "llama_model_qwen4exp::graph_mtp::graph_mtp",
-            "mctx_idx && hparams.indexer_kpool > 0",
-            "(!cparams.embeddings_nextn || cparams.embeddings_nextn_masked)",
-            "if (cparams.embeddings_nextn && !cparams.embeddings_nextn_masked && inp_out_ids)",
+            "mctx_hyb->get_idx() && hparams.indexer_kpool > 0",
+            "crop_after_nextn(inp_out_ids)",
         ):
             require(qwen4exp, needle, "Qwen4Exp standalone MTP draft-head support is incomplete")
         require(qwen4exp_h, "struct graph_mtp : public graph", "Qwen4Exp MTP graph declaration is missing")
@@ -270,7 +268,7 @@ def main() -> None:
     mtp_hybrid_qwen = create_memory.split("const bool mtp_on_hybrid_qwen", 1)[1].split(";", 1)[0]
     if "arch == LLM_ARCH_QWEN4EXP" in mtp_hybrid_qwen:
         raise AssertionError("Qwen4Exp MTP requires its owned hybrid/QSA indexer, not a plain dense cache")
-    require(create_memory, "arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP",
+    require(create_memory, "needs_mem_idx && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP",
             "Qwen4Exp MTP must select only its draft attention/indexer layer")
     if qwen4exp_path.is_file():
         require(qwen4exp, 'qwen4exp_shared_model(cparams, model, "token_embd")',

@@ -1,4 +1,5 @@
 #include "mmvdq.cuh"
+#include "common-reduce.cuh"
 #include "unary.cuh"
 
 #include <cstdlib>

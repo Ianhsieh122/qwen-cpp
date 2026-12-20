@@ -418,6 +418,7 @@ namespace GGUFMeta {
     // Named Prism metadata is read directly from llama-model.cpp, without the enum wrappers.
     template bool llama_model_loader::get_arr<std::string>(const std::string & key, std::vector<std::string> & result, bool required);
     template bool llama_model_loader::get_arr<int32_t>(const std::string & key, std::vector<int32_t> & result, bool required);
+    template bool llama_model_loader::get_arr<float>(const std::string & key, std::vector<float> & result, bool required);
 
     template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv kid, std::vector<std::string> & result, bool required);
     template bool llama_model_loader::get_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, bool required);
@@ -1452,7 +1453,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                     LLAMA_LOG_DEBUG("tensor %s (%zu MiB %s) buffer type overridden to %s\n",
                             tensor_name.c_str(),
                             ggml_nbytes(t_meta) / 1024 / 1024, ggml_type_name(t_meta->type),
-                            ggml_backend_buft_name(buft));
+                            buft ? ggml_backend_buft_name(buft) : "none");
                     break;
                 }
             }

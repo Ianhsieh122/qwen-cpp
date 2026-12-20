@@ -105,7 +105,7 @@ bool has_part(const std::vector<common_chat_prompt_part> & parts, const std::str
     // append() coalesces adjacent same-provenance text. The complete expected
     // span must still belong to one part with the required provenance.
     return std::any_of(parts.begin(), parts.end(), [&](const auto & part) {
-        return part.text.find(val) != std::string::npos && part.is_input == is_input;
+        return part.text.find(val) != std::string::npos && part.is_input() == is_input;
     });
 }
 
@@ -203,8 +203,8 @@ void test_normal_prompt_token_ids_unchanged(const test_ctx & c) {
         if (part.text.empty()) {
             continue;
         }
-        has_template_part = has_template_part || !part.is_input;
-        has_input_part    = has_input_part    ||  part.is_input;
+        has_template_part = has_template_part || !part.is_input();
+        has_input_part    = has_input_part    ||  part.is_input();
     }
     CHECK(has_template_part);
     CHECK(has_input_part);
@@ -345,7 +345,7 @@ void test_gpt_oss_return_replacement(const test_ctx & c) {
     CHECK(concat_parts(p.prompt.parts).find("<|return|>") == std::string::npos);
     if (!p.prompt.parts.empty()) {
         CHECK(ends_with(p.prompt.parts.back().text, "<|end|>"));
-        CHECK(!p.prompt.parts.back().is_input);
+        CHECK(!p.prompt.parts.back().is_input());
     }
 }
 
@@ -404,8 +404,8 @@ void test_qwen3_coder_continuation_provenance(const test_ctx & c) {
     // part right before the continued content
     bool prefix_before_content = false;
     for (size_t i = 1; i < p.prompt.parts.size(); i++) {
-        if (p.prompt.parts[i].text == last.content && p.prompt.parts[i].is_input &&
-            ends_with(p.prompt.parts[i - 1].text, "<|im_start|>assistant\n") && !p.prompt.parts[i - 1].is_input) {
+        if (p.prompt.parts[i].text == last.content && p.prompt.parts[i].is_input() &&
+            ends_with(p.prompt.parts[i - 1].text, "<|im_start|>assistant\n") && !p.prompt.parts[i - 1].is_input()) {
             prefix_before_content = true;
         }
     }

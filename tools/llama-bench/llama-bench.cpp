@@ -536,52 +536,7 @@ static void print_usage(int /* argc */, char ** argv) {
 }
 
 static ggml_type ggml_type_from_name(const std::string & s) {
-    if (s == "f16") {
-        return GGML_TYPE_F16;
-    }
-    if (s == "bf16") {
-        return GGML_TYPE_BF16;
-    }
-    if (s == "f8_e4m3") {
-        return GGML_TYPE_F8_E4M3;
-    }
-    if (s == "q8_0") {
-        return GGML_TYPE_Q8_0;
-    }
-    if (s == "q4_0") {
-        return GGML_TYPE_Q4_0;
-    }
-    if (s == "q4_1") {
-        return GGML_TYPE_Q4_1;
-    }
-    if (s == "q5_0") {
-        return GGML_TYPE_Q5_0;
-    }
-    if (s == "q5_1") {
-        return GGML_TYPE_Q5_1;
-    }
-    if (s == "q6_0") {
-        return GGML_TYPE_Q6_0;
-    }
-    if (s == "q6_1") {
-        return GGML_TYPE_Q6_1;
-    }
-    if (s == "q3_0") {
-        return GGML_TYPE_Q3_0;
-    }
-    if (s == "q3_1") {
-        return GGML_TYPE_Q3_1;
-    }
-    if (s == "q2_0") {
-        return GGML_TYPE_Q2_0S;
-    }
-    if (s == "q2_1") {
-        return GGML_TYPE_Q2_1;
-    }
-    if (s == "iq4_nl") {
-        return GGML_TYPE_IQ4_NL;
-    }
-    return GGML_TYPE_COUNT;
+    return common_parse_kv_cache_type(s);
 }
 
 static int32_t kvarn_bits_from_cache_type(const std::string & value) {

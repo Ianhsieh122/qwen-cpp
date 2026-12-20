@@ -1,4 +1,6 @@
 #include "gated-delta-net-volta.cuh"
+#include "common-fastdiv.cuh"
+#include "common-launch.cuh"
 #include "mma.cuh"
 
 using namespace ggml_cuda_mma;

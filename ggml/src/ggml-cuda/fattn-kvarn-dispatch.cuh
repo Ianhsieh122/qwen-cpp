@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "fattn-kvarn-route-policy.h"
 
 #include <cstdint>

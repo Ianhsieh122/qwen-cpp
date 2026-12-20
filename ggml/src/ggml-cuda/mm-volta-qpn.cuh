@@ -59,7 +59,7 @@
 #define GGML_CUDA_VOLTA_QPN_ARCH_GUARD 1
 #endif // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ == 700
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <cstddef>
 #include <cstdint>

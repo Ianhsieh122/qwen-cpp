@@ -1,3 +1,7 @@
+#include "common-context.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "fusion.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -135,7 +139,11 @@ static void unary_cuda(const T * x, T * dst, const int k, cudaStream_t stream) {
 }
 
 template <float (*op)(float), typename T>
-static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03) {
+static __global__ void unary_op_kernel_strided(
+        const T * x, T * dst, const int k,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3) {
     ggml_cuda_pdl_lc();
     const int i = blockDim.x*blockIdx.x + threadIdx.x;
 
@@ -149,17 +157,25 @@ static __global__ void unary_op_kernel_strided(const T * x, T * dst, const int k
     const int64_t i2 = rem % ne02;
     const int64_t i3 = rem / ne02;
     const size_t src_byte_offset = i0 * nb00 + i1 * nb01 + i2 * nb02 + i3 * nb03;
-    const T * src_ptr = (const T *)((const char *)x + src_byte_offset);
+    const size_t dst_byte_offset = i0 * nb0  + i1 * nb1  + i2 * nb2  + i3 * nb3;
+    const T * src_ptr = (const T *)((const char *)x   + src_byte_offset);
+          T * dst_ptr = (      T *)((      char *)dst + dst_byte_offset);
 
     ggml_cuda_pdl_sync();
-    dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
+    *dst_ptr = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(*src_ptr)));
 }
 
 template <float (*op)(float), typename T>
-static void unary_cuda_strided(const T * x, T * dst, const int k,const int64_t ne00,const int64_t ne01,const int64_t ne02,const size_t nb00,const size_t nb01,const size_t nb02,const size_t nb03, cudaStream_t stream) {
+static void unary_cuda_strided(
+        const T * x, T * dst, const int k,
+        const int64_t ne00, const int64_t ne01, const int64_t ne02,
+        const size_t nb00, const size_t nb01, const size_t nb02, const size_t nb03,
+        const size_t nb0,  const size_t nb1,  const size_t nb2,  const size_t nb3,
+        cudaStream_t stream) {
     const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
-    ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params, x, dst, k, ne00,ne01,ne02,nb00,nb01,nb02,nb03);
+    ggml_cuda_kernel_launch(unary_op_kernel_strided<op, T>, launch_params,
+        x, dst, k, ne00, ne01, ne02, nb00, nb01, nb02, nb03, nb0, nb1, nb2, nb3);
 }
 
 template <float (*op)(float)>
@@ -172,8 +188,9 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_ASSERT(src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16);
     GGML_ASSERT(src0->type == dst->type);
+    GGML_ASSERT(ggml_are_same_shape(src0, dst));
 
-    if (ggml_is_contiguous(src0)) {
+    if (ggml_is_contiguous(src0) && ggml_is_contiguous(dst)) {
         if (src0->type == GGML_TYPE_F16) {
             unary_cuda<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0), stream);
         } else if (src0->type == GGML_TYPE_BF16) {
@@ -185,15 +202,18 @@ void ggml_cuda_op_unary(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         if (src0->type == GGML_TYPE_F16) {
             unary_cuda_strided<op>((const half *)src0_d, (half *)dst_d, ggml_nelements(src0),
                 src0->ne[0], src0->ne[1], src0->ne[2],
-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream);
         } else if (src0->type == GGML_TYPE_BF16) {
             unary_cuda_strided<op>((const nv_bfloat16 *)src0_d, (nv_bfloat16 *)dst_d, ggml_nelements(src0),
                 src0->ne[0], src0->ne[1], src0->ne[2],
-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream);
         } else {
             unary_cuda_strided<op>((const float *)src0_d, (float *)dst_d, ggml_nelements(src0),
                 src0->ne[0], src0->ne[1], src0->ne[2],
-                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3], stream);
+                src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
+                dst->nb[0],  dst->nb[1],  dst->nb[2],  dst->nb[3], stream);
         }
     }
 }
@@ -759,6 +779,116 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+/* fused scale + silu (handles strided 2D row views such as qwen4exp hc_mix lo) */
+
+static __global__ void scale_silu_f32_kernel(
+        const float * __restrict__ x, float * __restrict__ dst,
+        const int64_t ne0, const int64_t ne1, const int64_t ne2, const int64_t k,
+        const int64_t s1, const int64_t s2, const int64_t s3, const float scale) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= k) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int64_t i0   = i % ne0;
+    const int64_t rem  = i / ne0;
+    const int64_t i1   = rem % ne1;
+    const int64_t rem2 = rem / ne1;
+    const int64_t i2   = rem2 % ne2;
+    const int64_t i3   = rem2 / ne2;
+
+    const float v = x[i3 * s3 + i2 * s2 + i1 * s1 + i0] * scale;
+    dst[i] = ggml_cuda_op_silu_single(v);
+}
+
+static __global__ void scale_silu_q8_1_f32_kernel(
+        const float * __restrict__ x, float * __restrict__ dst, block_q8_1 * __restrict__ q8_dst,
+        const int64_t ne0, const int64_t ne0_pad, const int64_t ne1, const int64_t ne2,
+        const int64_t s1, const int64_t s2, const int64_t s3, const float scale) {
+    ggml_cuda_pdl_lc();
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row = (int64_t) blockIdx.y;
+    if (col >= ne0_pad) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const int     lane = threadIdx.x & (WARP_SIZE - 1);
+    const int64_t ib   = col / QK8_1;
+    block_q8_1 *  b    = q8_dst + row * (ne0_pad / QK8_1) + ib;
+
+    if (col < ne0) {
+        const int64_t i1  = row % ne1;
+        const int64_t rem = row / ne1;
+        const int64_t i2  = rem % ne2;
+        const int64_t i3  = rem / ne2;
+
+        const float v = ggml_cuda_op_silu_single(x[i3 * s3 + i2 * s2 + i1 * s1 + col] * scale);
+        dst[row * ne0 + col] = v;
+
+        const float amax = warp_reduce_max<WARP_SIZE>(fabsf(v));
+        const float d    = amax / 127.0f;
+        const int8_t q   = amax == 0.0f ? 0 : (int8_t) roundf(v / d);
+        const int qsum   = warp_reduce_sum<WARP_SIZE>((int) q);
+
+        b->qs[lane] = q;
+        if (lane == 0) {
+            b->ds = make_half2(d, d * qsum);
+        }
+    } else {
+        b->qs[lane] = 0;
+        if (lane == 0) {
+            b->ds = make_half2(0.0f, 0.0f);
+        }
+    }
+}
+
+void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * silu_node) {
+    const ggml_tensor * src = scale_node->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    GGML_ASSERT(src->nb[0] == sizeof(float) && ggml_is_contiguous(silu_node));
+
+    float scale = 1.0f;
+    memcpy(&scale, (const float *) scale_node->op_params + 0, sizeof(float));
+
+    const int64_t ne0     = src->ne[0];
+    const int64_t ne0_pad = GGML_PAD(ne0, MATRIX_ROW_PADDING);
+    const int64_t nrows   = ggml_nrows(silu_node);
+    ggml_tensor * scratch = ggml_cuda_convert_scratch_any(silu_node);
+    if (scratch != nullptr && ctx.curr_stream_no == 0 &&
+            ne0 > 0 && (ne0 % QK8_1) == 0 && nrows > 0 && nrows <= 65535 &&
+            (size_t) (nrows * (ne0_pad / QK8_1)) * sizeof(block_q8_1) <= ggml_nbytes(scratch)) {
+        const dim3 grid_dims((uint32_t) (ne0_pad / CUDA_SILU_BLOCK_SIZE), (uint32_t) nrows, 1);
+        const dim3 block_dims(CUDA_SILU_BLOCK_SIZE, 1, 1);
+        const ggml_cuda_kernel_launch_params lp(grid_dims, block_dims, 0, ctx.stream());
+        ggml_cuda_kernel_launch(scale_silu_q8_1_f32_kernel, lp,
+                (const float *) src->data, (float *) silu_node->data, (block_q8_1 *) scratch->data,
+                ne0, ne0_pad, src->ne[1], src->ne[2],
+                (int64_t) (src->nb[1] / sizeof(float)),
+                (int64_t) (src->nb[2] / sizeof(float)),
+                (int64_t) (src->nb[3] / sizeof(float)),
+                scale);
+        ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE0, (int32_t) ne0);
+        return;
+    }
+
+    const int64_t k = ggml_nelements(silu_node);
+    const int64_t num_blocks = (k + CUDA_SILU_BLOCK_SIZE - 1) / CUDA_SILU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params =
+        ggml_cuda_kernel_launch_params((uint32_t) num_blocks, CUDA_SILU_BLOCK_SIZE, 0, ctx.stream());
+
+    ggml_cuda_kernel_launch(scale_silu_f32_kernel, launch_params,
+            (const float *) src->data, (float *) silu_node->data,
+            src->ne[0], src->ne[1], src->ne[2], k,
+            (int64_t) (src->nb[1] / sizeof(float)),
+            (int64_t) (src->nb[2] / sizeof(float)),
+            (int64_t) (src->nb[3] / sizeof(float)),
+            scale);
 }
 
 /* fused relu + sqr */

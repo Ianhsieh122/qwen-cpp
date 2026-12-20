@@ -18,7 +18,7 @@ static void test_cublas_zero_dim_guard_present(const char * source_file) {
 
     const std::string source((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
 
-    const auto impl = source.find("static void ggml_cuda_mul_mat_cublas_impl");
+    const auto impl = source.find("static bool ggml_cuda_mul_mat_cublas_impl");
     const auto guard = source.find(
         "ggml_is_empty(src0) || ggml_is_empty(src1) || ggml_is_empty(dst)", impl);
     const auto first_dispatch = source.find("CUBLAS_CHECK", impl);

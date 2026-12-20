@@ -26,8 +26,8 @@ def main() -> None:
             raise AssertionError(f"mmvq.cu Volta threshold missing {qtype} <= {limit}")
     require(
         mmvq,
-        "rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_x",
-        "mmvq.cu mul_mat_vec_q lacks nrows_x bounds guard for multi-row Volta decode",
+        "rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst",
+        "mmvq.cu mul_mat_vec_q lacks nrows_dst bounds guard for multi-row Volta decode",
     )
     require(
         mmvq,
@@ -59,13 +59,13 @@ def main() -> None:
     fattn_mma = (ROOT / "ggml/src/ggml-cuda/fattn-mma-f16.cuh").read_text(encoding="utf-8")
     volta_mma = fattn_mma.split("ggml_cuda_fattn_mma_get_config_volta(", 1)[1].split("ggml_cuda_fattn_mma_get_config_rdna(", 1)[0]
     for ncols in (8, 16, 32, 128):
-        if not re.search(rf"GGML_CUDA_FATTN_MMA_CONFIG_CASE\(\s*256,\s*256,\s*{ncols},\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*1,\s*true\)", volta_mma):
+        if not re.search(rf"GGML_CUDA_FATTN_MMA_CONFIG_CASE\(\s*256,\s*256,\s*{ncols},\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*\d+,\s*1,\s*(?:true|false)\)", volta_mma):
             raise AssertionError(f"Volta MMA (256, 256, {ncols}) must set nstages_target = 1")
     if not re.search(r"GGML_CUDA_FATTN_MMA_CONFIG_CASE\(\s*256,\s*256,\s*64,\s*256,\s*1,\s*64,\s*64,\s*64,\s*64,\s*1,\s*false\)", volta_mma):
         raise AssertionError("Volta MMA (256, 256, 64) must use tuned 256-thread 64-tile config")
 
     fattn = (ROOT / "ggml/src/ggml-cuda/fattn.cu").read_text(encoding="utf-8")
-    require(fattn, "Q->ne[1] * ncols2 < 32", "fattn.cu Volta m8n8k4 MMA gate must enforce >= 32 cols")
+    require(fattn, "Q->ne[1] * ncols2 <= 16", "fattn.cu Volta m8n8k4 MMA gate must enforce > 16 cols (32-col MMA tile)")
     require(
         fattn,
         "cc == GGML_CUDA_CC_VOLTA && Q->ne[0] == 256 && V->ne[0] == 256 && gqa_ratio > 4 && Q->ne[1] <= 16",
@@ -146,8 +146,9 @@ def main() -> None:
     require(graph_h, "embeddings_nextn_fp16", "llama-graph.h allow_reuse missing embeddings_nextn_fp16 check")
 
     # Phase 4: Volta prmt/lop3 Q4_K f16 dequant, cuBLAS src1 F16 cache, chunked CUDA graphs, hoisted row-outer MMVQ
+    mm_cu = (ROOT / "ggml/src/ggml-cuda/mm.cu").read_text(encoding="utf-8")
     require(convert, "lop3.b32 %0, %0, 0x000f000f, 0x64006400, 0xea;", "convert.cu dequantize_block_q4_K_f16 missing Volta lop3 unpacker")
-    require(cuda_cu, "GGML_CUDA_CUBLAS_CACHE_SRC1", "ggml-cuda.cu missing cuBLAS src1 F16 cache")
+    require(mm_cu, "GGML_CUDA_CUBLAS_CACHE_SRC1", "mm.cu missing cuBLAS src1 F16 cache")
     require(cuda_cu, "GGML_CUDA_GRAPH_CHUNK_SIZE", "ggml-cuda.cu missing chunked CUDA graph support")
     require(mmvq, "kbx_row_offsets[rows_per_cuda_block]", "mmvq.cu missing hoisted branchless row offsets for multi-col CSE")
 
@@ -179,7 +180,7 @@ def main() -> None:
     require(mmvq, "vec_dot_iq4_xs_q8_1_multi_vdr4", "mmvq.cu missing multi-col IQ4_XS unpack-once kernel")
     require(gdn_volta, "smem_exp_g", "gated-delta-net-volta.cu missing precomputed chunk exp(G) table")
     require(gdn_volta, "smem_decay", "gated-delta-net-volta.cu missing precomputed decay table")
-    require(cuda_cu, "32 * 1024 * 1024", "ggml-cuda.cu missing 32 MiB cuBLAS src1 F16 cache")
+    require(mm_cu, "32 * 1024 * 1024", "mm.cu missing 32 MiB cuBLAS src1 F16 cache")
     require(cuda_cu, "ggml_backend_fill_causal_mask_f16_async", "ggml-cuda.cu missing GPU causal mask fill proc")
     ggml_h = (ROOT / "ggml/include/ggml.h").read_text(encoding="utf-8")
     kv_cache_cpp = (ROOT / "src/llama-kv-cache.cpp").read_text(encoding="utf-8")

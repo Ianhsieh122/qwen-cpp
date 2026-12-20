@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common-context.cuh"
 #include "fattn-mma-kvarn.cuh"
 
 void ggml_cuda_fattn_kvarn_init_descs(

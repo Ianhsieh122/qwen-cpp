@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 void ggml_cuda_op_norm(ggml_backend_cuda_context & ctx,
                        ggml_tensor *               dst,
@@ -20,6 +20,13 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                                      ggml_tensor *               dst,
                                      ggml_tensor *               mul_tensor,
                                      ggml_tensor *               add_tensor);
+
+// Fused RMS_NORM(x) * w * sigmoid(gate): qwen4exp GDN gated output norm (build_norm_gated).
+void ggml_cuda_op_rms_norm_mul_sigmoid_mul(ggml_backend_cuda_context & ctx,
+                                           ggml_tensor *               rms_norm,
+                                           ggml_tensor *               mul_w,
+                                           ggml_tensor *               sigmoid_node,
+                                           ggml_tensor *               mul_out);
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

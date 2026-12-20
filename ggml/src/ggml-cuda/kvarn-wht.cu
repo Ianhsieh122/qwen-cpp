@@ -1,4 +1,5 @@
 #include "kvarn-wht.cuh"
+#include "common-reduce.cuh"
 
 #include <cstdlib>
 

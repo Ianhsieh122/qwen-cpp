@@ -166,6 +166,21 @@ struct common_sampler {
         cur_p = { cur.data(), cur.size(), -1, false };
     }
 
+    void set_raw_logits(struct llama_context * ctx, int idx) {
+        const llama_model * model = llama_get_model(ctx);
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        const int n_vocab = llama_vocab_n_tokens(vocab);
+
+        const auto * logits = llama_get_raw_logits_ith(ctx, idx);
+        GGML_ASSERT(logits != nullptr);
+        cur.resize(n_vocab);
+        for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+            cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+        }
+
+        cur_p = { cur.data(), cur.size(), -1, false };
+    }
+
     common_time_meas tm() {
         return common_time_meas(t_total_us, params.no_perf);
     }
@@ -440,16 +455,12 @@ struct common_sampler * common_sampler_init(
         llama_sampler_chain_add(chain, smpl);
     }
 
-    if (grmr && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
-
-        params.backend_sampling = false;
-    }
-
-    if (rbudget && params.backend_sampling) {
-        LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
-
-        params.backend_sampling = false;
+    if ((grmr || rbudget) && params.backend_sampling) {
+        LOG_DBG("%s: keeping backend sampling active with speculative %s%s%s validation (lazy raw-logits fallback on rejection)\n",
+                __func__,
+                grmr ? "grammar" : "",
+                (grmr && rbudget) ? "+" : "",
+                rbudget ? "reasoning-budget" : "");
     }
 
     auto * result = new common_sampler {
@@ -692,6 +703,36 @@ bool common_sampler_force_reasoning_end(struct common_sampler * gsmpl, bool incl
     return common_reasoning_budget_force_end(gsmpl->rbudget, include_message);
 }
 
+static void common_sampler_apply_chain_cpu(struct llama_sampler * chain, llama_token_data_array * cur_p) {
+    const int n = llama_sampler_chain_n(chain);
+    for (int i = 0; i < n; ++i) {
+        struct llama_sampler * s = llama_sampler_chain_get(chain, i);
+        if (s != nullptr && s->iface != nullptr && s->iface->apply != nullptr) {
+            llama_sampler_apply(s, cur_p);
+        }
+    }
+}
+
+static llama_token common_sampler_resample_from_raw(
+        struct common_sampler * gsmpl,
+        struct llama_context  * ctx,
+        int                     idx,
+        bool                    apply_grammar) {
+    gsmpl->set_raw_logits(ctx, idx);
+
+    llama_sampler_apply(gsmpl->rbudget, &gsmpl->cur_p);
+
+    if (apply_grammar && grammar_should_apply(gsmpl)) {
+        llama_sampler_apply(gsmpl->grmr, &gsmpl->cur_p);
+    }
+
+    common_sampler_apply_chain_cpu(gsmpl->chain, &gsmpl->cur_p);
+
+    GGML_ASSERT(gsmpl->cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+
+    return gsmpl->cur_p.data[gsmpl->cur_p.selected].id;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -705,18 +746,35 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    const bool rbudget_forcing = rbudget && common_reasoning_budget_get_state(rbudget) == REASONING_BUDGET_FORCING;
+    const bool need_grammar_first = grammar_first && grammar_should_apply(gsmpl);
+    const bool used_backend_prefix =
+        llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL ||
+        llama_get_sampled_probs_ith(ctx, idx) != nullptr ||
+        llama_get_sampled_logits_ith(ctx, idx) != nullptr;
+
+    // When reasoning budget is actively forcing end tokens or the caller requested grammar_first,
+    // we must mask raw logits before applying the sampling chain.
+    if (used_backend_prefix && (rbudget_forcing || need_grammar_first)) {
+        id = common_sampler_resample_from_raw(gsmpl, ctx, idx, need_grammar_first);
+
+        if (common_sampler_force_reasoning_end_on_eog(gsmpl, id)) {
+            id = common_sampler_resample_from_raw(gsmpl, ctx, idx, /*apply_grammar=*/false);
+        }
+
+        return id;
+    }
+
     gsmpl->set_logits(ctx, idx);
 
-    // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
+    // Check if a backend sampler has already sampled a token.
+    // Even with a grammar or reasoning budget attached, we validate the GPU-sampled token on CPU
+    // and only lazily fetch this single raw logits row on the rare rejection or EOG-in-reasoning event.
     {
         id = llama_get_sampled_token_ith(ctx, idx);
 
         if (id != LLAMA_TOKEN_NULL) {
-            LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
-
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
+            LOG_DBG("%s: Backend sampler selected token: '%d'\n", __func__, id);
 
             for (size_t i = 0; i < cur_p.size; ++i) {
                 if (cur_p.data[i].id == id) {
@@ -725,7 +783,28 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                 }
             }
 
-            return id;
+            if (common_sampler_force_reasoning_end_on_eog(gsmpl, id)) {
+                return common_sampler_resample_from_raw(gsmpl, ctx, idx, /*apply_grammar=*/false);
+            }
+
+            if (!grammar_should_apply(gsmpl)) {
+                return id;
+            }
+
+            // Grammar-based rejection check on the single GPU-sampled token (no-op while awaiting lazy trigger).
+            {
+                llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+                llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+
+                llama_sampler_apply(grmr, &single_token_data_array);
+
+                if (single_token_data_array.data[0].logit != -INFINITY) {
+                    return id;
+                }
+            }
+
+            // Rare grammar rejection: lazily fetch raw logits for this row only and resample on CPU.
+            return common_sampler_resample_from_raw(gsmpl, ctx, idx, /*apply_grammar=*/true);
         }
     }
 
@@ -741,6 +820,9 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     id = cur_p.data[cur_p.selected].id;
 
     if (common_sampler_force_reasoning_end_on_eog(gsmpl, id)) {
+        if (used_backend_prefix) {
+            return common_sampler_resample_from_raw(gsmpl, ctx, idx, /*apply_grammar=*/false);
+        }
         gsmpl->set_logits(ctx, idx);
         llama_sampler_apply(rbudget, &cur_p);
         llama_sampler_apply(chain, &cur_p);
@@ -767,6 +849,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     // resampling:
     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+    if (used_backend_prefix) {
+        return common_sampler_resample_from_raw(gsmpl, ctx, idx, /*apply_grammar=*/true);
+    }
+
     gsmpl->set_logits(ctx, idx);
 
     llama_sampler_apply(rbudget,  &cur_p);
