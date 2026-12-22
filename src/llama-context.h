@@ -138,6 +138,7 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_fp16(bool value);
     void set_embeddings_layer_inp_tail(uint32_t n_tail);
+    void set_embeddings_layer_inp_pause(bool value);
     void set_embeddings_dflash_inp_f16(const ggml_fp16_t * data, int64_t n_rows);
     void set_embeddings_layer_inp_dev(bool value);
     bool set_embeddings_layer_inp_attn(bool value);
@@ -418,6 +419,7 @@ private:
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>>       embd_layer_inp;
+    bool                embeddings_layer_inp_pause = false;
     std::vector<buffer_view<ggml_fp16_t>> embd_layer_inp_f16;
     std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
 

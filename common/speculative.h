@@ -38,6 +38,9 @@ bool common_speculative_dflash_adaptive_dm_supported(int32_t selector_top_k);
 bool common_speculative_dflash_backend_sampling_allowed(
         bool requested, int32_t target_device_count, bool is_dflash2);
 bool common_speculative_adaptive_dm_supported(const common_speculative * spec);
+bool common_speculative_adaptive_dm_binary_only(const common_speculative * spec);
+std::vector<int> common_speculative_adaptive_dm_ladder(const common_speculative * spec);
+bool common_speculative_adaptive_dm_pause_taps(const common_speculative * spec);
 
 // True when a model-backed draft context is a non-owning view of target KV state.
 bool common_speculative_draft_memory_is_shared(const common_speculative * spec);

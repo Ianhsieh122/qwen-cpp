@@ -7,6 +7,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 static constexpr int SERVER_ADAPTIVE_DM_PROFIT_POSITIONS  = 128;
 static constexpr int SERVER_ADAPTIVE_DM_PROFIT_DEPTHS     = SERVER_ADAPTIVE_DM_PROFIT_POSITIONS + 1;
@@ -265,6 +266,8 @@ struct server_adaptive_dm_state {
     int32_t adaptive_n_max  = -1;
 
     bool    dm_adaptive       = true;
+    bool    dm_binary_only    = false;
+    std::vector<int> dm_ladder; // optional explicit positive draft-width ladder (excluding 0)
     int32_t dm_off_dwell      = 8;
     int32_t dm_probe_interval = 16;
     float   dm_probe_fraction = 0.25f;
@@ -326,6 +329,8 @@ struct server_adaptive_dm_state {
     int32_t profit_baseline_probe_resume_n = -1;
     int32_t profit_off_probe_failures = 0;
     int32_t profit_off_probe_next_n = -1;
+    int32_t profit_off_cycles = 0;
+    bool    profit_off_probe_pending = false;
     int32_t profit_active_episode_n = -1;
     int32_t profit_active_episode_start_samples = 0;
     double  profit_active_episode_start_output_tokens = 0.0;
@@ -339,8 +344,28 @@ struct server_adaptive_dm_state {
     double  profit_request_depth_start_output_tokens[PROFIT_DEPTHS] = {};
     double  profit_request_depth_start_cycle_ms[PROFIT_DEPTHS] = {};
 
-    void configure(const common_params_speculative & spec) {
+    // Ladder mode (DFlash2) request-local probe accumulators. The first cycles
+    // after entering a depth (graph-shape switch / request warmup) are skipped
+    // so the measured throughput reflects steady-state decoding.
+    int32_t ladder_run_depth = -1;
+    int32_t ladder_run_cycles = 0;
+    int32_t ladder_active_depth = -1;
+    int32_t ladder_probe_depth = -1;
+    int32_t ladder_cycles_at_active = 0;
+    int32_t ladder_probe_cursor = 0;
+    bool    ladder_decision_ready = false;
+    int32_t ladder_below_profit_count = 0;
+    int32_t ladder_off_cycles = 0;
+    int32_t ladder_off_probe_failures = 0;
+    int32_t ladder_samples[PROFIT_DEPTHS] = {};
+    double  ladder_output_tokens[PROFIT_DEPTHS] = {};
+    double  ladder_cycle_ms[PROFIT_DEPTHS] = {};
+
+    void configure(const common_params_speculative & spec, bool binary_only = false,
+            const std::vector<int> & ladder = {}) {
         dm_adaptive = server_adaptive_dm_uses_profit_controller(spec.dm_controller);
+        dm_binary_only = binary_only;
+        dm_ladder = ladder;
         dm_profit_min = spec.dm_profit_min;
         dm_profit_raise_margin = spec.dm_profit_raise_margin;
         dm_profit_lower_margin = spec.dm_profit_lower_margin;
@@ -348,6 +373,53 @@ struct server_adaptive_dm_state {
         dm_profit_min_samples = spec.dm_profit_min_samples;
         dm_profit_warmup = spec.dm_profit_warmup;
         dm_profit_baseline_interval = spec.dm_profit_baseline_interval;
+    }
+
+    bool ladder_active() const {
+        return !dm_binary_only && !dm_ladder.empty();
+    }
+
+    int profit_ladder_depths(int base_n_max, int * out, int out_cap) const {
+        if (out_cap <= 0 || base_n_max <= 0) {
+            return 0;
+        }
+
+        int n = 0;
+        auto add_unique = [&](int value) {
+            if (value <= 0 || value > base_n_max || n >= out_cap) {
+                return;
+            }
+            for (int i = 0; i < n; ++i) {
+                if (out[i] == value) {
+                    return;
+                }
+            }
+            out[n++] = value;
+        };
+
+        for (const int value : dm_ladder) {
+            add_unique(value);
+        }
+        add_unique(base_n_max);
+        std::sort(out, out + n);
+        return n;
+    }
+
+    int profit_build_candidates(int base_n_max, int * out, int out_cap) const {
+        if (!dm_ladder.empty()) {
+            if (out_cap <= 0) {
+                return 0;
+            }
+            int n = 0;
+            out[n++] = 0;
+            int depths[PROFIT_CANDIDATES];
+            const int n_depths = profit_ladder_depths(base_n_max, depths, PROFIT_CANDIDATES);
+            for (int i = 0; i < n_depths && n < out_cap; ++i) {
+                out[n++] = depths[i];
+            }
+            return n;
+        }
+        return server_adaptive_dm_build_candidates(base_n_max, out, out_cap);
     }
 
     void profit_mark_request_measurement_boundary(bool require_depth_measurements) {
@@ -408,10 +480,25 @@ struct server_adaptive_dm_state {
         profit_baseline_probe_resume_n = -1;
         profit_off_probe_failures = 0;
         profit_off_probe_next_n = -1;
+        profit_off_cycles = 0;
+        profit_off_probe_pending = false;
         profit_active_episode_n = -1;
         profit_active_episode_start_samples = 0;
         profit_active_episode_start_output_tokens = 0.0;
         profit_active_episode_start_cycle_ms = 0.0;
+        ladder_run_depth = -1;
+        ladder_run_cycles = 0;
+        ladder_active_depth = -1;
+        ladder_probe_depth = -1;
+        ladder_cycles_at_active = 0;
+        ladder_probe_cursor = 0;
+        ladder_decision_ready = false;
+        ladder_below_profit_count = 0;
+        ladder_off_cycles = 0;
+        ladder_off_probe_failures = 0;
+        std::fill_n(ladder_samples, PROFIT_DEPTHS, 0);
+        std::fill_n(ladder_output_tokens, PROFIT_DEPTHS, 0.0);
+        std::fill_n(ladder_cycle_ms, PROFIT_DEPTHS, 0.0);
     }
 
     void reset_profit_state() {
@@ -629,6 +716,19 @@ struct server_adaptive_dm_state {
             return 0;
         }
 
+        if (dm_binary_only) {
+            out[0] = base_n_max;
+            return 1;
+        }
+
+        if (!dm_ladder.empty()) {
+            int depths[PROFIT_CANDIDATES];
+            const int n_depths = profit_ladder_depths(base_n_max, depths, PROFIT_CANDIDATES);
+            const int n = std::min(out_cap, n_depths);
+            std::copy(depths, depths + n, out);
+            return n;
+        }
+
         int n = 0;
         auto add_unique = [&](int value) {
             if (value <= 0 || value > base_n_max || n >= out_cap) {
@@ -668,7 +768,7 @@ struct server_adaptive_dm_state {
     }
 
     int profit_next_lower_rescue_probe_depth(int current_n, int base_n_max) const {
-        if (current_n <= 1 || base_n_max < 12) {
+        if (dm_binary_only || current_n <= 1 || base_n_max < 12) {
             return -1;
         }
 
@@ -720,6 +820,21 @@ struct server_adaptive_dm_state {
     int profit_off_probe_depths(int base_n_max, int * out, int out_cap) const {
         if (out_cap <= 0 || base_n_max <= 0) {
             return 0;
+        }
+
+        if (dm_binary_only) {
+            out[0] = base_n_max;
+            return 1;
+        }
+
+        if (!dm_ladder.empty()) {
+            int depths[PROFIT_CANDIDATES];
+            const int n_depths = profit_ladder_depths(base_n_max, depths, PROFIT_CANDIDATES);
+            const int n = std::min(out_cap, n_depths);
+            for (int i = 0; i < n; ++i) {
+                out[i] = depths[n_depths - 1 - i];
+            }
+            return n;
         }
 
         int n = 0;
@@ -904,8 +1019,34 @@ struct server_adaptive_dm_state {
     }
 
     int profit_active_explore_depths(int current_n, int base_n_max, int * out, int out_cap) const {
-        if (out_cap <= 0 || base_n_max <= 0) {
+        if (dm_binary_only || out_cap <= 0 || base_n_max <= 0) {
             return 0;
+        }
+
+        if (!dm_ladder.empty()) {
+            int depths[PROFIT_CANDIDATES];
+            const int n_depths = profit_ladder_depths(base_n_max, depths, PROFIT_CANDIDATES);
+            const int current = std::clamp<int>(current_n, 0, base_n_max);
+            const int budget = std::min(out_cap, profit_active_explore_budget(base_n_max));
+            std::vector<std::pair<int, int>> ordered;
+            ordered.reserve(n_depths);
+            for (int i = 0; i < n_depths; ++i) {
+                if (depths[i] == current) {
+                    continue;
+                }
+                ordered.push_back({ std::abs(depths[i] - current), depths[i] });
+            }
+            std::sort(ordered.begin(), ordered.end(), [](const auto & a, const auto & b) {
+                if (a.first != b.first) {
+                    return a.first < b.first;
+                }
+                return a.second > b.second;
+            });
+            const int n = std::min<int>(budget, (int) ordered.size());
+            for (int i = 0; i < n; ++i) {
+                out[i] = ordered[i].second;
+            }
+            return n;
         }
 
         const int current = std::clamp<int>(current_n, 0, base_n_max);
@@ -1036,6 +1177,9 @@ struct server_adaptive_dm_state {
     }
 
     int profit_active_min_samples(int base_n_max) const {
+        if (dm_binary_only) {
+            return std::max<int>(1, dm_profit_min_samples);
+        }
         const int capped_window = base_n_max <= 8 ? 3 : 6;
         return std::max<int>(dm_profit_min_samples, capped_window);
     }
@@ -1126,6 +1270,15 @@ struct server_adaptive_dm_state {
         return base * multiplier;
     }
 
+    bool profit_should_probe_from_off() const {
+        return dm_binary_only &&
+            profit_baseline_ready() &&
+            !profit_baseline_probe_pending &&
+            adaptive_n_max == 0 &&
+            profit_off_probe_next_n > 0 &&
+            profit_off_cycles >= profit_off_probe_interval();
+    }
+
     bool profit_should_probe_baseline() const {
         return dm_profit_baseline_interval > 0 &&
             profit_baseline_ready() &&
@@ -1198,6 +1351,29 @@ struct server_adaptive_dm_state {
         const float output_tokens = requested_n_max <= 0 ? 1.0f : 1.0f + (float) std::max(0, n_accepted);
         const float actual_draft_tokens = (float) std::max(0, actual_n_draft);
 
+        if (ladder_active()) {
+            const int depth = requested_n_max <= 0 ? 0 : requested_n_max;
+            if (depth >= 0 && depth < PROFIT_DEPTHS) {
+                if (ladder_run_depth != depth) {
+                    ladder_run_depth = depth;
+                    ladder_run_cycles = 0;
+                }
+                ladder_run_cycles++;
+                constexpr int warmup_cycles = 2;
+                if (ladder_run_cycles > warmup_cycles) {
+                    ladder_samples[depth]++;
+                    ladder_output_tokens[depth] += (double) output_tokens;
+                    ladder_cycle_ms[depth] += (double) cycle_ms;
+                }
+                if (depth == ladder_active_depth && depth != ladder_probe_depth) {
+                    ladder_cycles_at_active++;
+                    if (ladder_active_depth == 0 && ladder_probe_depth < 0) {
+                        ladder_off_cycles++;
+                    }
+                }
+            }
+        }
+
         if (requested_n_max > 0 &&
                 requested_n_max == adaptive_n_max &&
                 profit_last_recommended_n > 0 &&
@@ -1219,8 +1395,12 @@ struct server_adaptive_dm_state {
         if (requested_n_max <= 0) {
             profit_cycles_since_baseline = 0;
             profit_baseline_probe_pending = false;
+            if (dm_binary_only && adaptive_n_max == 0 && profit_baseline_ready() && profit_off_probe_next_n > 0) {
+                profit_off_cycles++;
+            }
         } else if (profit_baseline_ready()) {
             profit_cycles_since_baseline++;
+            profit_off_cycles = 0;
         }
     }
 
@@ -1247,6 +1427,360 @@ struct server_adaptive_dm_state {
                 ? base_n_max
                 : std::clamp<int>(adaptive_n_max, 0, base_n_max));
         const bool returning_from_baseline_probe = profit_baseline_probe_resume_n > 0;
+
+        if (ladder_active()) {
+            const int min_samples = std::max<int>(1, dm_profit_min_samples);
+            int ladder_depths[PROFIT_CANDIDATES];
+            const int n_ladder = profit_ladder_depths(base_n_max, ladder_depths, PROFIT_CANDIDATES);
+            if (n_ladder <= 0) {
+                profit_current_score = baseline_score;
+                profit_last_recommended_n = 0;
+                return 0;
+            }
+
+            auto score_from = [&](int depth, int min_cnt, float * out_score) -> bool {
+                if (depth < 0 || depth >= PROFIT_DEPTHS) {
+                    return false;
+                }
+                if (ladder_samples[depth] < min_cnt || ladder_cycle_ms[depth] <= 0.0) {
+                    return false;
+                }
+                const float score = server_adaptive_dm_score(
+                        (float) ladder_output_tokens[depth], (float) ladder_cycle_ms[depth]);
+                if (score <= 0.0f) {
+                    return false;
+                }
+                if (out_score) {
+                    *out_score = score;
+                }
+                return true;
+            };
+
+            // Phase 1: measure the no-spec baseline accurately before choosing a width.
+            if (ladder_active_depth < 0) {
+                if (ladder_samples[0] < min_samples) {
+                    profit_current_score = baseline_score;
+                    profit_last_recommended_n = 0;
+                    return 0;
+                }
+                ladder_active_depth = ladder_depths[n_ladder / 2];
+                ladder_probe_depth = -1;
+                ladder_cycles_at_active = 0;
+                ladder_probe_cursor = n_ladder / 2;
+                profit_current_score = baseline_score;
+                profit_last_recommended_n = ladder_active_depth;
+                return ladder_active_depth;
+            }
+
+            float base_score = 0.0f;
+            if (!score_from(0, min_samples, &base_score)) {
+                base_score = baseline_score;
+            }
+
+            const int active = ladder_active_depth;
+            if (active == 0) {
+                // Periodically wake-up probe after a disable so a temporary prose dip
+                // does not permanently disable speculation for the rest of a long reply.
+                if (ladder_probe_depth > 0) {
+                    const int probe = ladder_probe_depth;
+                    if (ladder_samples[probe] < 1) {
+                        profit_current_score = base_score;
+                        profit_last_recommended_n = probe;
+                        return probe;
+                    }
+                    float probe_score = 0.0f;
+                    const bool have_probe = score_from(probe, 1, &probe_score);
+                    ladder_probe_depth = -1;
+                    ladder_off_cycles = 0;
+                    if (have_probe && probe_score >= base_score * (1.0f + dm_profit_min)) {
+                        ladder_active_depth = probe;
+                        ladder_cycles_at_active = 0;
+                        ladder_below_profit_count = 0;
+                        ladder_off_probe_failures = 0;
+                        // Re-seed EWMA from the fresh wake-up probe so stale pre-disable
+                        // samples do not immediately re-trip the disable threshold.
+                        if (probe < PROFIT_DEPTHS && ladder_samples[probe] > 0) {
+                            profit_depth[probe].output_tokens =
+                                (float) (ladder_output_tokens[probe] / ladder_samples[probe]);
+                            profit_depth[probe].cycle_ms =
+                                (float) (ladder_cycle_ms[probe] / ladder_samples[probe]);
+                        }
+                        profit_current_score = probe_score;
+                        profit_last_recommended_n = probe;
+                        LOG_INF("adaptive-dm: ladder wake-up probe %d -> re-enable (probe=%.2f baseline=%.2f)\n",
+                                probe, (double) probe_score, (double) base_score);
+                        return probe;
+                    }
+                    ladder_off_probe_failures = std::min(ladder_off_probe_failures + 1, 4);
+                    LOG_INF("adaptive-dm: ladder wake-up probe %d rejected (probe=%.2f baseline=%.2f failures=%d)\n",
+                            probe, (double) probe_score, (double) base_score, ladder_off_probe_failures);
+                    profit_current_score = base_score;
+                    profit_last_recommended_n = 0;
+                    return 0;
+                }
+
+                const int base_off_interval = std::max<int>(16, dm_probe_interval * 16);
+                const int off_interval = std::min<int>(512, base_off_interval << std::min(ladder_off_probe_failures, 2));
+                if (ladder_off_cycles >= off_interval) {
+                    const int wake_depth = ladder_depths[n_ladder / 2];
+                    ladder_probe_depth = wake_depth;
+                    ladder_off_cycles = 0;
+                    ladder_samples[wake_depth] = 0;
+                    ladder_output_tokens[wake_depth] = 0.0;
+                    ladder_cycle_ms[wake_depth] = 0.0;
+                    profit_current_score = base_score;
+                    profit_last_recommended_n = wake_depth;
+                    return wake_depth;
+                }
+
+                profit_current_score = base_score;
+                profit_last_recommended_n = 0;
+                return 0;
+            }
+
+            // Phase 2: measure the initial production width and keep it only if it beats baseline.
+            if (!ladder_decision_ready) {
+                if (ladder_samples[active] < min_samples) {
+                    profit_current_score = base_score;
+                    profit_last_recommended_n = active;
+                    return active;
+                }
+                float active_score = 0.0f;
+                if (!score_from(active, min_samples, &active_score) ||
+                        active_score < base_score * (1.0f - dm_profit_min)) {
+                    ladder_active_depth = 0;
+                    ladder_probe_depth = -1;
+                    ladder_off_cycles = 0;
+                    ladder_off_probe_failures = 0;
+                    ladder_decision_ready = true;
+                    profit_current_score = base_score;
+                    profit_last_recommended_n = 0;
+                    LOG_INF("adaptive-dm: ladder baseline wins over initial depth %d (baseline=%.2f)\n",
+                            active, (double) base_score);
+                    return 0;
+                }
+                ladder_decision_ready = true;
+                ladder_below_profit_count = 0;
+                LOG_INF("adaptive-dm: ladder initial depth %d (score=%.2f baseline=%.2f)\n",
+                        active, (double) active_score, (double) base_score);
+            }
+
+            // Recent throughput of the active width from the controller EWMA stats.
+            float active_recent = 0.0f;
+            if (active < PROFIT_DEPTHS && profit_depth[active].samples > 0 &&
+                    profit_depth[active].cycle_ms > 0.0f) {
+                active_recent = server_adaptive_dm_score(
+                        profit_depth[active].output_tokens, profit_depth[active].cycle_ms);
+            }
+            if (active_recent <= 0.0f) {
+                score_from(active, 1, &active_recent);
+            }
+
+            // Disable speculation when the active width falls below the no-spec baseline.
+            if (active_recent > 0.0f && active_recent < base_score * (1.0f - dm_profit_min)) {
+                ladder_below_profit_count++;
+                const int dwell = std::min<int>(std::max(1, dm_off_dwell), 4);
+                if (ladder_below_profit_count >= dwell) {
+                    ladder_active_depth = 0;
+                    ladder_probe_depth = -1;
+                    ladder_off_cycles = 0;
+                    ladder_off_probe_failures = 0;
+                    profit_current_score = base_score;
+                    profit_last_recommended_n = 0;
+                    LOG_INF("adaptive-dm: ladder disabling depth %d (recent=%.2f baseline=%.2f)\n",
+                            active, (double) active_recent, (double) base_score);
+                    return 0;
+                }
+            } else {
+                ladder_below_profit_count = 0;
+            }
+
+            // Phase 3: an in-flight challenger probe.
+            if (ladder_probe_depth > 0) {
+                const int probe = ladder_probe_depth;
+                if (ladder_samples[probe] < 1) {
+                    profit_current_score = active_recent;
+                    profit_last_recommended_n = probe;
+                    return probe;
+                }
+                float probe_score = 0.0f;
+                const bool have_probe = score_from(probe, 1, &probe_score);
+                const bool better = have_probe &&
+                        probe_score >= base_score * (1.0f + dm_profit_min) &&
+                        probe_score > active_recent * (1.0f + dm_profit_raise_margin);
+                ladder_probe_depth = -1;
+                ladder_cycles_at_active = 0;
+                if (better) {
+                    ladder_active_depth = probe;
+                    ladder_below_profit_count = 0;
+                    profit_current_score = probe_score;
+                    profit_last_recommended_n = probe;
+                    LOG_INF("adaptive-dm: ladder probe %d -> switch from %d to %d (probe=%.2f active=%.2f)\n",
+                            probe, active, probe, (double) probe_score, (double) active_recent);
+                    return probe;
+                }
+                LOG_INF("adaptive-dm: ladder probe %d rejected (probe=%.2f active=%.2f baseline=%.2f)\n",
+                        probe, (double) probe_score, (double) active_recent, (double) base_score);
+                profit_current_score = active_recent;
+                profit_last_recommended_n = active;
+                return active;
+            }
+
+            // Periodically probe the next alternate ladder width.
+            const int probe_interval = std::max<int>(8, dm_probe_interval * 2);
+            if (ladder_cycles_at_active >= probe_interval) {
+                int alt = -1;
+                for (int step = 0; step < n_ladder; ++step) {
+                    const int idx = (ladder_probe_cursor + step) % n_ladder;
+                    const int depth = ladder_depths[idx];
+                    if (depth > 0 && depth != active) {
+                        alt = depth;
+                        ladder_probe_cursor = (idx + 1) % n_ladder;
+                        break;
+                    }
+                }
+                if (alt > 0) {
+                    ladder_probe_depth = alt;
+                    ladder_cycles_at_active = 0;
+                    ladder_samples[alt] = 0;
+                    ladder_output_tokens[alt] = 0.0;
+                    ladder_cycle_ms[alt] = 0.0;
+                    profit_current_score = active_recent;
+                    profit_last_recommended_n = alt;
+                    return alt;
+                }
+                ladder_cycles_at_active = 0;
+            }
+
+            profit_current_score = active_recent > 0.0f ? active_recent : base_score;
+            profit_last_recommended_n = active;
+            return active;
+        }
+
+        if (dm_binary_only) {
+            if (returning_from_baseline_probe) {
+                const float active_score =
+                    profit_depth[base_n_max].samples > 0
+                        ? server_adaptive_dm_score(
+                              profit_depth[base_n_max].output_tokens,
+                              profit_depth[base_n_max].cycle_ms)
+                        : 0.0f;
+                const bool profitable = active_score >= baseline_score * (1.0f + dm_profit_min);
+                profit_baseline_probe_resume_n = -1;
+                profit_consecutive_below_profit = 0;
+                profit_off_probe_pending = false;
+                if (profitable) {
+                    profit_off_probe_failures = 0;
+                    profit_off_cycles = 0;
+                    profit_current_score = active_score;
+                    profit_last_recommended_n = base_n_max;
+                    return base_n_max;
+                }
+                profit_off_cycles = 0;
+                profit_prepare_off_probe_sweep(base_n_max);
+                profit_current_score = active_score > 0.0f ? active_score : baseline_score;
+                profit_last_recommended_n = 0;
+                return 0;
+            }
+
+            if (current_n == 0) {
+                // Cold-start baseline collection finished (no disable has occurred yet) -> bootstrap straight to base_n_max.
+                if (profit_off_probe_next_n < 0) {
+                    profit_off_cycles = 0;
+                    profit_off_probe_pending = false;
+                    profit_current_score = baseline_score;
+                    profit_last_recommended_n = base_n_max;
+                    return base_n_max;
+                }
+                if (profit_should_probe_from_off()) {
+                    profit_off_cycles = 0;
+                    profit_off_probe_pending = true;
+                    profit_current_score = baseline_score;
+                    profit_last_recommended_n = base_n_max;
+                    LOG_INF("adaptive-dm: binary off-dwell re-probing depth %d (interval=%d failures=%d)\n",
+                            base_n_max, profit_off_probe_interval(), profit_off_probe_failures);
+                    return base_n_max;
+                }
+                profit_current_score = baseline_score;
+                profit_last_recommended_n = 0;
+                return 0;
+            }
+
+            if (profit_off_probe_pending) {
+                // Evaluate the fresh re-probe episode only (avoid stale prose history vetoing code).
+                const float probe_score = profit_active_episode_score(base_n_max);
+                if (probe_score <= 0.0f) {
+                    profit_current_score = baseline_score;
+                    profit_last_recommended_n = base_n_max;
+                    return base_n_max;
+                }
+                profit_off_probe_pending = false;
+                const bool profitable = probe_score >= baseline_score * (1.0f + dm_profit_min);
+                profit_note_off_probe_result(base_n_max, base_n_max, profitable);
+                profit_consecutive_below_profit = 0;
+                profit_off_cycles = 0;
+                if (profitable) {
+                    profit_current_score = probe_score;
+                    profit_last_recommended_n = base_n_max;
+                    LOG_INF("adaptive-dm: binary re-probe enabled depth %d "
+                            "(probe_score=%.3f baseline=%.3f profit_min=%.3f)\n",
+                            base_n_max, probe_score, baseline_score, dm_profit_min);
+                    return base_n_max;
+                }
+                profit_current_score = probe_score;
+                profit_last_recommended_n = 0;
+                LOG_INF("adaptive-dm: binary re-probe paused depth %d "
+                        "(probe_score=%.3f baseline=%.3f profit_min=%.3f next_interval=%d)\n",
+                        base_n_max, probe_score, baseline_score, dm_profit_min, profit_off_probe_interval());
+                return 0;
+            }
+
+            // Active binary state: only ever {0, base_n_max}.
+            if (!profit_depth_ready_for_decision(base_n_max) ||
+                    !profit_active_episode_ready(base_n_max, base_n_max)) {
+                profit_consecutive_below_profit = 0;
+                profit_current_score = baseline_score;
+                profit_last_recommended_n = base_n_max;
+                return base_n_max;
+            }
+
+            // Use EWMA throughput so code -> prose regime shifts pause quickly.
+            const float ewma_score = server_adaptive_dm_score(
+                    profit_depth[base_n_max].output_tokens,
+                    profit_depth[base_n_max].cycle_ms);
+            const bool profitable = ewma_score >= baseline_score * (1.0f + dm_profit_min);
+            if (profitable) {
+                profit_consecutive_below_profit = 0;
+                profit_off_probe_failures = 0;
+                profit_off_cycles = 0;
+                profit_current_score = ewma_score;
+                profit_last_recommended_n = base_n_max;
+                return base_n_max;
+            }
+
+            profit_consecutive_below_profit++;
+            // Bail out quickly when throughput collapses below half of no-spec baseline
+            // (e.g. ~10-15 t/s prose vs 38.6 t/s baseline); borderline cases keep full dm_off_dwell.
+            const int required_dwell = (ewma_score < baseline_score * 0.5f)
+                ? std::min<int>(dm_off_dwell, 2)
+                : dm_off_dwell;
+            if (profit_consecutive_below_profit >= required_dwell) {
+                profit_off_cycles = 0;
+                profit_prepare_off_probe_sweep(base_n_max);
+                profit_current_score = ewma_score;
+                profit_last_recommended_n = 0;
+                LOG_INF("adaptive-dm: disabling speculative depth %d "
+                        "(ewma_score=%.3f baseline=%.3f profit_min=%.3f below_count=%d)\n",
+                        base_n_max, ewma_score, baseline_score,
+                        dm_profit_min, profit_consecutive_below_profit);
+                return 0;
+            }
+
+            profit_current_score = ewma_score;
+            profit_last_recommended_n = base_n_max;
+            return base_n_max;
+        }
+
         const bool collecting_initial_probe_set =
             profit_baseline_probe_resume_n <= 0 &&
             !profit_request_requires_fresh_switch_sample &&
@@ -1280,7 +1814,7 @@ struct server_adaptive_dm_state {
         }
 
         int candidates[PROFIT_CANDIDATES];
-        int n_candidates = server_adaptive_dm_build_candidates(base_n_max, candidates, PROFIT_CANDIDATES);
+        int n_candidates = profit_build_candidates(base_n_max, candidates, PROFIT_CANDIDATES);
         {
             bool found = false;
             for (int i = 0; i < n_candidates; i++) {

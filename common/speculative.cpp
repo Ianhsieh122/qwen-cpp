@@ -216,6 +216,8 @@ struct common_speculative_impl {
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
     virtual bool adaptive_dm_supported() const { return false; }
+    virtual bool adaptive_dm_binary_only() const { return false; }
+    virtual bool adaptive_dm_ladder() const { return false; }
     virtual bool draft_memory_is_shared() const { return false; }
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
@@ -1108,9 +1110,12 @@ protected:
         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
-        if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 || type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
-            LOG_INF("%s: %s uses its fixed trained block; Bee adaptive draft-max is disabled\n",
-                    __func__, type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR ? "LiliCorr" : "DFlash2");
+        if (type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2) {
+            LOG_INF("%s: DFlash2 feeds its fixed trained block (%d tokens) and emits up to %d drafts; Bee adaptive draft-max selects from a width ladder when enabled\n",
+                    __func__, block_size, std::max(0, block_size - 1));
+        } else if (type == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR) {
+            LOG_INF("%s: LiliCorr uses its fixed trained block; Bee adaptive draft-max is disabled\n",
+                    __func__);
         }
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
         LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
@@ -1532,7 +1537,17 @@ public:
     }
 
     bool adaptive_dm_supported() const override {
-        return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+               type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 ||
+               type == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+    }
+
+    bool adaptive_dm_binary_only() const override {
+        return false;
+    }
+
+    bool adaptive_dm_ladder() const override {
+        return type == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
     }
 
 };
@@ -1909,9 +1924,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
-        // record where each block starts and its size
+        // record where each block starts and how many drafts to emit
         std::vector<int32_t> i_block_beg(n_seq, -1);
-        std::vector<int32_t> n_block    (n_seq,  0);
+        std::vector<int32_t> n_emit_all (n_seq,  0);
+
+        // DFlash2 is trained on its full non-causal noise block (block_size tokens).
+        // Always run the drafter attention over that full block, but only emit the
+        // first n_emit positions for target verification. This keeps the selector
+        // lattice faithful to training while allowing the verify width to shrink.
+        const int32_t n_block_tokens = block_size;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -1923,10 +1944,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
-            const int32_t n_block_tokens = n_draft + 1;
+            const int32_t n_max_cfg = std::min(params.n_max, block_size - 1);
+            const int32_t n_emit = dp.n_max >= 0 ? std::min(dp.n_max, n_max_cfg) : n_max_cfg;
+            if (n_emit <= 0 || (uint64_t) dp.pos0 + n_block_tokens > llama_n_ctx_seq(ctx_dft)) {
+                dp.drafting = false;
+                continue;
+            }
+            n_emit_all[seq_id] = n_emit;
             i_block_beg[seq_id] = batch.size();
-            n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
                 batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, false);
             }
@@ -1950,7 +1975,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
 
             const int32_t beg            = i_block_beg[seq_id];
-            const int32_t n_block_tokens = n_block[seq_id];
+            const int32_t n_emit         = n_emit_all[seq_id];
 
             auto & result = *dp.result;
 
@@ -1973,7 +1998,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<int32_t> sorted_idx;
 
             int32_t predecessor = 0;
-            for (int32_t i = 1; i < n_block_tokens; ++i) {
+            for (int32_t i = 1; i <= n_emit; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
@@ -3742,6 +3767,49 @@ bool common_speculative_adaptive_dm_supported(const common_speculative * spec) {
     return false;
 }
 
+std::vector<int> common_speculative_adaptive_dm_ladder(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return {};
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->adaptive_dm_ladder()) {
+            // Intermediate verify widths between off (0) and the full block (15).
+            return { 3, 7, 15 };
+        }
+    }
+
+    return {};
+}
+
+bool common_speculative_adaptive_dm_pause_taps(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->adaptive_dm_binary_only() || impl->adaptive_dm_ladder()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool common_speculative_adaptive_dm_binary_only(const common_speculative * spec) {
+    if (spec == nullptr) {
+        return false;
+    }
+
+    for (const auto & impl : spec->impls) {
+        if (impl->adaptive_dm_binary_only()) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool common_speculative_draft_memory_is_shared(const common_speculative * spec) {
     if (spec == nullptr) {
         return false;
@@ -3934,6 +4002,8 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     result.cache_type_k = params_spec.cache_type_k;
     result.cache_type_v = params_spec.cache_type_v;
+    result.cache_type_k_swa = GGML_TYPE_COUNT;
+    result.cache_type_v_swa = GGML_TYPE_COUNT;
     result.cache_kvarn_bits_k = params_spec.cache_kvarn_bits_k;
     result.cache_kvarn_bits_v = params_spec.cache_kvarn_bits_v;
     result.cache_kvarn_swa_bits_k = 0;
@@ -3968,12 +4038,18 @@ common_params common_base_params_to_speculative(const common_params & params) {
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);
+        const bool is_dflash2 = std::any_of(
+                params.speculative.types.begin(), params.speculative.types.end(),
+                [](common_speculative_type t) { return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2; });
+        // DFlash2 always feeds its full trained block (16 tokens by default), even
+        // when only a prefix of the drafted positions is emitted for verification.
+        const int32_t draft_per_seq = is_dflash2 ? std::max<int32_t>(per_seq, 16) : per_seq;
         if (params_spec.n_ubatch == 0 && !params_spec.n_ubatch_inherit_target) {
             // All active slots' non-causal noise blocks must fit in one micro-batch.
             result.n_ubatch = (int32_t) std::max<int64_t>(128,
-                    std::min<int64_t>(INT32_MAX, (int64_t) params.n_parallel * per_seq));
+                    std::min<int64_t>(INT32_MAX, (int64_t) params.n_parallel * draft_per_seq));
         }
-        result.n_outputs_max = params.n_parallel * per_seq;
+        result.n_outputs_max = params.n_parallel * draft_per_seq;
         if (params_spec.backend_sampling) {
             result.n_outputs_max_per_seq = per_seq;
         }

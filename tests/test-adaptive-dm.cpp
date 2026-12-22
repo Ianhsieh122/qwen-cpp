@@ -1161,5 +1161,250 @@ int main() {
         assert(failed.profit_off_probe_interval() == 4);
     }
 
+    // Binary-only DFlash2 profit gating: candidates are strictly {0, block_size - 1}.
+    {
+        assert(!common_speculative_adaptive_dm_binary_only(nullptr));
+
+        server_adaptive_dm_state bin;
+        common_params_speculative spec_off;
+        spec_off.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+        spec_off.dm_controller = COMMON_SPECULATIVE_DM_CONTROLLER_OFF;
+        bin.configure(spec_off, /* binary_only = */ true);
+        assert(!bin.dm_adaptive);
+        assert(bin.dm_binary_only);
+
+        common_params_speculative spec_on = spec_off;
+        spec_on.dm_controller = COMMON_SPECULATIVE_DM_CONTROLLER_PROFIT;
+        spec_on.dm_profit_min = 0.05f;
+        spec_on.dm_profit_min_samples = 3;
+        bin.configure(spec_on, /* binary_only = */ true);
+        bin.dm_off_dwell = 2;
+        bin.dm_probe_interval = 16;
+        assert(bin.dm_adaptive);
+        assert(bin.dm_binary_only);
+
+        int buf[SERVER_ADAPTIVE_DM_PROFIT_CANDIDATES];
+        assert(bin.profit_initial_probe_depths(15, buf, 8) == 1 && buf[0] == 15);
+        assert(bin.profit_off_probe_depths(15, buf, 8) == 1 && buf[0] == 15);
+        assert(bin.profit_active_explore_depths(15, 15, buf, 8) == 0);
+        assert(bin.profit_next_lower_rescue_probe_depth(15, 15) == -1);
+
+        // Cold start: seed no-spec baseline (38.6 t/s = 25.9 ms/tok), then jump straight to 15.
+        assert(bin.decide_profit_n_max(15) == 0);
+        bin.apply_profit_recommendation(0);
+        for (int i = 0; i < 3; ++i) {
+            bin.observe_profit_timing(0, 0, 0, 0.0f, 25.9f, 0.0f, 25.9f);
+        }
+        assert(bin.decide_profit_n_max(15) == 15);
+        bin.apply_profit_recommendation(15);
+
+        // Low-acceptance prose (~15% accept: 2.25 accepted -> 3.25 tok / 115 ms = 28.3 t/s).
+        for (int i = 0; i < 3; ++i) {
+            observe_profit_cycle(bin, 15, 15, 2, 115.0f);
+        }
+        // First below-profit check counts dwell 1/2 -> stays at 15.
+        assert(bin.decide_profit_n_max(15) == 15);
+        observe_profit_cycle(bin, 15, 15, 2, 115.0f);
+        // Second below-profit check hits dwell 2/2 -> pauses directly to 0.
+        assert(bin.decide_profit_n_max(15) == 0);
+        bin.apply_profit_recommendation(0);
+        assert(bin.profit_off_probe_interval() == 16);
+
+        // Paused tokens advance off-dwell counter until interval=16, never probing intermediate depths.
+        for (int i = 0; i < 15; ++i) {
+            bin.observe_profit_timing(0, 0, 0, 0.0f, 25.9f, 0.0f, 25.9f);
+            assert(bin.decide_profit_n_max(15) == 0);
+        }
+        bin.observe_profit_timing(0, 0, 0, 0.0f, 25.9f, 0.0f, 25.9f);
+        assert(bin.decide_profit_n_max(15) == 15);
+        assert(bin.profit_off_probe_pending);
+        bin.apply_profit_recommendation(15);
+
+        // Failed re-probe (still low-acceptance prose) pauses back to 0 and backs off 16 -> 32.
+        observe_profit_cycle(bin, 15, 15, 1, 91.0f);
+        assert(bin.decide_profit_n_max(15) == 0);
+        assert(!bin.profit_off_probe_pending);
+        assert(bin.profit_off_probe_interval() == 32);
+        bin.apply_profit_recommendation(0);
+
+        // After 32 paused tokens, a profitable code probe (10 accepted / 89 ms = 123.6 t/s)
+        // must immediately re-enable 15 even though historical prose EWMA was low.
+        for (int i = 0; i < 31; ++i) {
+            bin.observe_profit_timing(0, 0, 0, 0.0f, 25.9f, 0.0f, 25.9f);
+            assert(bin.decide_profit_n_max(15) == 0);
+        }
+        bin.observe_profit_timing(0, 0, 0, 0.0f, 25.9f, 0.0f, 25.9f);
+        assert(bin.decide_profit_n_max(15) == 15);
+        assert(bin.profit_off_probe_pending);
+        bin.apply_profit_recommendation(15);
+        observe_profit_cycle(bin, 15, 15, 10, 89.0f);
+        assert(bin.decide_profit_n_max(15) == 15);
+        assert(!bin.profit_off_probe_pending);
+        assert(bin.profit_off_probe_interval() == 16);
+
+        // Code -> prose regime shift decays EWMA below baseline and pauses back to 0.
+        bool paused_after_shift = false;
+        for (int i = 0; i < 40; ++i) {
+            observe_profit_cycle(bin, 15, 15, 1, 95.0f);
+            const int rec = bin.decide_profit_n_max(15);
+            assert(rec == 0 || rec == 15);
+            if (rec == 0) {
+                paused_after_shift = true;
+                break;
+            }
+        }
+        assert(paused_after_shift);
+
+        // Catastrophic binary slowdown (< 0.5x baseline) pauses in at most 2 below-profit checks
+        // even when dm_off_dwell is larger (default 8).
+        {
+            server_adaptive_dm_state severe;
+            severe.configure(spec_on, /* binary_only = */ true);
+            severe.dm_off_dwell = 8;
+            severe.dm_probe_interval = 16;
+            for (int i = 0; i < 3; ++i) {
+                severe.observe_profit_timing(0, 0, 0, 0.0f, 25.9f, 0.0f, 25.9f);
+            }
+            assert(severe.decide_profit_n_max(15) == 15);
+            severe.apply_profit_recommendation(15);
+            for (int i = 0; i < 3; ++i) {
+                observe_profit_cycle(severe, 15, 15, 0, 100.0f); // 10.0 t/s (< 0.5 * 38.6)
+            }
+            assert(severe.decide_profit_n_max(15) == 15); // dwell 1/2
+            observe_profit_cycle(severe, 15, 15, 0, 100.0f);
+            assert(severe.decide_profit_n_max(15) == 0);  // dwell 2/2 -> paused
+        }
+    }
+
+    // DFlash2 width ladder: DFlash2 is no longer locked to binary {0, 15}; the
+    // profit controller starts at the middle width, probes alternate ladder
+    // widths with residence, and falls back to no-spec when slower than baseline.
+    {
+        common_params_speculative spec_ladder;
+        spec_ladder.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2 };
+        spec_ladder.dm_controller = COMMON_SPECULATIVE_DM_CONTROLLER_PROFIT;
+        spec_ladder.dm_profit_min_samples = 2;
+        spec_ladder.dm_profit_min = 0.05f;
+
+        server_adaptive_dm_state lad;
+        lad.configure(spec_ladder, /* binary_only = */ false, { 3, 7, 15 });
+        lad.dm_probe_interval = 4;
+        assert(lad.dm_adaptive);
+        assert(!lad.dm_binary_only);
+        assert(lad.ladder_active());
+
+        int buf[SERVER_ADAPTIVE_DM_PROFIT_CANDIDATES];
+        assert(lad.profit_build_candidates(15, buf, 8) == 4);
+        assert(buf[0] == 0 && buf[1] == 3 && buf[2] == 7 && buf[3] == 15);
+        assert(lad.profit_build_candidates(7, buf, 8) == 3);
+        assert(buf[0] == 0 && buf[1] == 3 && buf[2] == 7);
+        assert(lad.profit_build_candidates(5, buf, 8) == 3);
+        assert(buf[0] == 0 && buf[1] == 3 && buf[2] == 5);
+        assert(lad.profit_initial_probe_depths(15, buf, 8) == 3);
+        assert(buf[0] == 3 && buf[1] == 7 && buf[2] == 15);
+        assert(lad.profit_off_probe_depths(15, buf, 8) == 3);
+        assert(buf[0] == 15 && buf[1] == 7 && buf[2] == 3);
+
+        // Cold start: measure baseline first (2 warmup skipped + 2 samples),
+        // then start production at the middle ladder width (7).
+        assert(lad.decide_profit_n_max(15) == 0);
+        lad.apply_profit_recommendation(0);
+        for (int i = 0; i < 4; ++i) {
+            observe_profit_cycle(lad, 0, 0, 0, 30.0f); // 33.3 t/s baseline
+        }
+        assert(lad.decide_profit_n_max(15) == 7);
+        lad.apply_profit_recommendation(7);
+
+        // Measure initial depth 7: 6 tok / 60 ms = 100 t/s beats baseline.
+        for (int i = 0; i < 4; ++i) {
+            observe_profit_cycle(lad, 7, 7, 5, 60.0f);
+        }
+        assert(lad.decide_profit_n_max(15) == 7);
+        lad.apply_profit_recommendation(7);
+
+        // Production at 7 until the probe interval, then probe depth 15.
+        for (int i = 0; i < 4; ++i) {
+            observe_profit_cycle(lad, 7, 7, 5, 60.0f);
+        }
+        assert(lad.decide_profit_n_max(15) == 15);
+        lad.apply_profit_recommendation(15);
+
+        // Probe 15: 2 warmup skipped + 1 sample at 16 tok / 80 ms = 200 t/s
+        // (faster than active 7) switches production to 15.
+        for (int i = 0; i < 3; ++i) {
+            observe_profit_cycle(lad, 15, 15, 15, 80.0f);
+        }
+        assert(lad.decide_profit_n_max(15) == 15);
+        lad.apply_profit_recommendation(15);
+        assert(lad.ladder_active_depth == 15);
+
+        // Baseline wins over the initial width when the initial width is slow.
+        server_adaptive_dm_state lad_base;
+        lad_base.configure(spec_ladder, /* binary_only = */ false, { 3, 7, 15 });
+        lad_base.dm_probe_interval = 4;
+        assert(lad_base.decide_profit_n_max(15) == 0);
+        lad_base.apply_profit_recommendation(0);
+        for (int i = 0; i < 4; ++i) {
+            observe_profit_cycle(lad_base, 0, 0, 0, 30.0f);
+        }
+        assert(lad_base.decide_profit_n_max(15) == 7);
+        lad_base.apply_profit_recommendation(7);
+        for (int i = 0; i < 4; ++i) {
+            observe_profit_cycle(lad_base, 7, 7, 1, 120.0f); // 16.7 t/s
+        }
+        assert(lad_base.decide_profit_n_max(15) == 0);
+        assert(lad_base.ladder_active_depth == 0);
+
+        // An active width whose EWMA throughput decays below baseline is disabled.
+        server_adaptive_dm_state lad_slow;
+        common_params_speculative spec_slow = spec_ladder;
+        spec_slow.dm_profit_min_samples = 1;
+        lad_slow.configure(spec_slow, /* binary_only = */ false, { 3, 7, 15 });
+        lad_slow.dm_probe_interval = 100;
+        lad_slow.dm_off_dwell = 2;
+        assert(lad_slow.decide_profit_n_max(15) == 0);
+        lad_slow.apply_profit_recommendation(0);
+        for (int i = 0; i < 3; ++i) {
+            observe_profit_cycle(lad_slow, 0, 0, 0, 30.0f);
+        }
+        assert(lad_slow.decide_profit_n_max(15) == 7);
+        lad_slow.apply_profit_recommendation(7);
+        for (int i = 0; i < 3; ++i) {
+            observe_profit_cycle(lad_slow, 7, 7, 3, 60.0f); // 66.7 t/s
+        }
+        assert(lad_slow.decide_profit_n_max(15) == 7);
+        int rec = 7;
+        for (int i = 0; i < 40 && rec != 0; ++i) {
+            observe_profit_cycle(lad_slow, 7, 7, 0, 120.0f); // 8.3 t/s
+            rec = lad_slow.decide_profit_n_max(15);
+        }
+        assert(rec == 0);
+        assert(lad_slow.ladder_active_depth == 0);
+
+        // After disabling, ladder mode periodically runs a wake-up probe and
+        // re-enables when throughput recovers (re-seeding EWMA so stale slow
+        // samples do not immediately re-disable it).
+        lad_slow.dm_probe_interval = 1; // base_off_interval = 16
+        lad_slow.apply_profit_recommendation(0);
+        for (int i = 0; i < 16; ++i) {
+            observe_profit_cycle(lad_slow, 0, 0, 0, 30.0f);
+        }
+        // Wake-up probe triggers at middle ladder width (7).
+        assert(lad_slow.decide_profit_n_max(15) == 7);
+        lad_slow.apply_profit_recommendation(7);
+        // 2 warmup cycles + 1 steady-state sample at 6 tok / 60 ms = 100 t/s.
+        for (int i = 0; i < 3; ++i) {
+            observe_profit_cycle(lad_slow, 7, 7, 5, 60.0f);
+        }
+        assert(lad_slow.decide_profit_n_max(15) == 7);
+        assert(lad_slow.ladder_active_depth == 7);
+        assert(lad_slow.ladder_off_probe_failures == 0);
+        // Next cycle must remain enabled (EWMA was re-seeded from the wake-up probe).
+        lad_slow.apply_profit_recommendation(7);
+        observe_profit_cycle(lad_slow, 7, 7, 5, 60.0f);
+        assert(lad_slow.decide_profit_n_max(15) == 7);
+        assert(lad_slow.ladder_active_depth == 7);
+    }
+
     return 0;
 }

@@ -8001,6 +8001,29 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
                                                        "{\"arg1\":1}"))
             .run();
 
+        // Zero-arg declared tool call directly on first message with trailing <|eot|>
+        const common_chat_tool recall_memories_tool = {
+            /* .name = */ "recall_memories",
+            /* .description = */ "Recall saved memories",
+            /* .parameters = */ R"({"type": "object", "properties": {}})",
+        };
+        const std::string recall_call_markup =
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"recall_memories\">\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls>";
+        tst.test(" to=recall_memories<|message|>" + recall_call_markup + "<|eot|>")
+            .tools({ recall_memories_tool })
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect(message_with_tool_call("recall_memories", "{}"))
+            .run();
+
+        // Undeclared / prompt-defined tool call falls back to content instead of failing parse
+        tst.test(" to=recall_memories<|message|>" + recall_call_markup + "<|eot|>")
+            .reasoning_format(COMMON_REASONING_FORMAT_AUTO)
+            .expect_content(recall_call_markup)
+            .run();
+
         // Reasoning still reaches the reasoning channel with commentary in the picture
         tst.test(" to=self<|message|>Thinking.<|eom|>"
                  "<|start|>assistant to=commentary<|message|>Working on it.<|eom|>"

@@ -21,6 +21,10 @@ struct build_vit_opts {
 
     // whether to skip the automatic post-layernorm (model.post_ln_w) applied at the end
     bool skip_post_ln = false;
+
+    // run FFN down-projection in F32 to prevent FP16 temp output overflow on Ampere+
+    // (ggml_cuda_cublas_preferred_type returns F16 on sm_80+ even when dst is F32)
+    bool ffn_down_f32 = false;
 };
 
 struct mtmd_graph {
@@ -126,7 +130,8 @@ struct mtmd_graph {
             ggml_tensor * down,
             ggml_tensor * down_b,
             ffn_op_type type_op,
-            int il) const;
+            int il,
+            bool down_f32 = false) const;
 
     ggml_tensor * build_moe_ffn(
             ggml_tensor * cur,

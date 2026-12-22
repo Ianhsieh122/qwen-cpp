@@ -8,32 +8,41 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FLASH_ATTN_AVAILABLE)
 
 namespace ggml_sm70_small_t {
 
-constexpr int D            = 256;
-constexpr int Br           = 32;
-constexpr int Bc           = 64;
-constexpr int Warps        = 8;
-constexpr int Threads      = Warps * 32; // 256
-constexpr int DChunks      = D / 8;      // 32
-constexpr int DSlice       = D / Warps;  // 32 PV cols per warp
-constexpr int DChunksLocal = DSlice / 8; // 4
-constexpr int KeyGroups    = Bc / 8;     // 8 (one 8-key QK^T group per warp)
-constexpr int SmemPad      = 8;          // 16-byte aligned row pad to avoid 32-way bank conflicts
-constexpr int Stride       = D + SmemPad;  // 264 halves
-constexpr int PStride      = Bc + SmemPad; // 72 halves
+constexpr int Br        = 32;
+constexpr int Bc        = 64;
+constexpr int Warps     = 8;
+constexpr int Threads   = Warps * 32; // 256
+constexpr int KeyGroups = Bc / 8;     // 8 (one 8-key QK^T group per warp)
+constexpr int SmemPad   = 8;          // 16-byte aligned row pad to avoid 32-way bank conflicts
+constexpr int PStride   = Bc + SmemPad; // 72 halves
 
-constexpr size_t SmemBytes =
-    sizeof(half) * (Br * Stride          // q_s:  16,896 B
-                  + Bc * Stride          // k_s:  33,792 B
-                  + Bc * Stride          // v_s:  33,792 B
-                  + Br * PStride)        // p_s:   4,608 B
-    + sizeof(float) * Warps * 32;        // red_s: 1,024 B  -> total 90,112 B <= 98,304 B (96 KB Volta opt-in)
+template <int D>
+struct sm70_tile_cfg {
+    static_assert(D == 128 || D == 256, "SM70 small-T FA only supports D=128 and D=256");
+    static constexpr int DChunks         = D / 8;                   // 16 (D=128), 32 (D=256)
+    static constexpr int DSlice          = D / Warps;               // 16 (D=128), 32 (D=256)
+    static constexpr int DChunksLocal    = DSlice / 8;              //  2 (D=128),  4 (D=256)
+    static constexpr int RowsPerWarpLoad = 32 / DChunks;            //  2 (D=128),  1 (D=256)
+    static constexpr int RowStep         = Warps * RowsPerWarpLoad; // 16 (D=128),  8 (D=256)
+    static constexpr int ChunksPerThread = Bc * DChunks / Threads;  //  4 (D=128),  8 (D=256)
+    static constexpr int Stride          = D + SmemPad;             // 136 (D=128), 264 (D=256)
+    static constexpr int MinBlocksPerSM  = (D == 128) ? 2 : 1;      //  2 (D=128),  1 (D=256)
+    static constexpr size_t SmemBytes =
+        sizeof(half) * (Br * Stride
+                      + Bc * Stride
+                      + Bc * Stride
+                      + Br * PStride)
+        + sizeof(float) * Warps * 32;
+};
 
-static_assert(SmemBytes <= 96 * 1024, "SM70 small-T shared memory exceeds Volta 96 KB opt-in limit");
+static_assert(sm70_tile_cfg<128>::SmemBytes == 48 * 1024, "SM70 small-T D=128 shared memory must be exact 48 KB for 2 CTAs/SM");
+static_assert(sm70_tile_cfg<256>::SmemBytes <= 96 * 1024, "SM70 small-T D=256 shared memory exceeds Volta 96 KB opt-in limit");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
 
@@ -210,8 +219,8 @@ __device__ __forceinline__ int4 decode_kv_chunk_reg(const kv_stage_reg<type_KV> 
 
 #endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
 
-template <ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
-__launch_bounds__(Threads, 1)
+template <int D, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
+__launch_bounds__(Threads, sm70_tile_cfg<D>::MinBlocksPerSM)
 static __global__ void flash_attn_sm70_small_t_kernel(
         const char * __restrict__ Q_ptr,
         const char * __restrict__ K_ptr,
@@ -233,15 +242,15 @@ static __global__ void flash_attn_sm70_small_t_kernel(
         const int32_t gqa_ratio,
         const int32_t ntiles_q) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
+    using Cfg = sm70_tile_cfg<D>;
     constexpr float LOG2E = 1.4426950408889634f;
     constexpr unsigned FullMask = 0xffffffffu;
-    constexpr int ChunksPerThread = Bc * (D / 8) / Threads; // 8
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     half  * q_s    = reinterpret_cast<half *>(smem_raw);
-    half  * k_s    = q_s + Br * Stride;
-    half  * v_s    = k_s + Bc * Stride;
-    half  * p_s    = v_s + Bc * Stride;
+    half  * k_s    = q_s + Br * Cfg::Stride;
+    half  * v_s    = k_s + Bc * Cfg::Stride;
+    half  * p_s    = v_s + Bc * Cfg::Stride;
     float * red_s  = reinterpret_cast<float *>(p_s + Br * PStride);
 
     const int q_tile      = blockIdx.x;
@@ -254,6 +263,9 @@ static __global__ void flash_attn_sm70_small_t_kernel(
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int lane_row = (Cfg::RowsPerWarpLoad == 1) ? 0 : (lane >> 4);
+    const int lane_d   = (Cfg::RowsPerWarpLoad == 1) ? lane : (lane & 15);
+    const int warp_row = warp * Cfg::RowsPerWarpLoad + lane_row;
 
     const int total_rows_kv = ne01 * gqa_ratio;
     const int row_base      = q_tile * Br;
@@ -267,14 +279,14 @@ static __global__ void flash_attn_sm70_small_t_kernel(
     const int tok_max   = (row_base + row_count - 1) / gqa_ratio;
 
     // Stage Q tile [Br, D] into shared memory as FP16.
-    for (int r = warp; r < Br; r += Warps) {
+    for (int r = warp_row; r < Br; r += Cfg::RowStep) {
         const int gr = row_base + r;
-        half * q_dst = q_s + r * Stride + lane * 8;
+        half * q_dst = q_s + r * Cfg::Stride + lane_d * 8;
         if (r < row_count) {
             const int tok = gr / gqa_ratio;
             const int h   = gr - tok * gqa_ratio;
             const float2 * q_src = reinterpret_cast<const float2 *>(
-                Q_ptr + sequence * nb03 + (head_base + h) * nb02 + tok * nb01 + lane * 8 * sizeof(float));
+                Q_ptr + sequence * nb03 + (head_base + h) * nb02 + tok * nb01 + lane_d * 8 * sizeof(float));
             half2 qh[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -306,9 +318,9 @@ static __global__ void flash_attn_sm70_small_t_kernel(
     const int tok_lo = (r_lo < row_count) ? (gr_lo / gqa_ratio) : -1;
     const int tok_hi = (r_hi < row_count) ? (gr_hi / gqa_ratio) : -1;
 
-    float acc_f[DChunksLocal][8];
+    float acc_f[Cfg::DChunksLocal][8];
 #pragma unroll
-    for (int c = 0; c < DChunksLocal; ++c) {
+    for (int c = 0; c < Cfg::DChunksLocal; ++c) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             acc_f[c][i] = 0.0f;
@@ -337,26 +349,26 @@ static __global__ void flash_attn_sm70_small_t_kernel(
         return hit;
     };
 
-    kv_stage_reg<type_K> k_reg[ChunksPerThread];
-    kv_stage_reg<type_V> v_reg[ChunksPerThread];
+    kv_stage_reg<type_K> k_reg[Cfg::ChunksPerThread];
+    kv_stage_reg<type_V> v_reg[Cfg::ChunksPerThread];
 
     auto load_tile_to_regs = [&](int kb_tile) {
         const int k0 = kb_tile * Bc;
         if (k0 + Bc <= ne11) {
-            const char * k_base = K_head + int64_t(k0 + warp) * nb11;
-            const char * v_base = V_head + int64_t(k0 + warp) * nb21;
+            const char * k_base = K_head + int64_t(k0 + warp_row) * nb11;
+            const char * v_base = V_head + int64_t(k0 + warp_row) * nb21;
 #pragma unroll
-            for (int i = 0; i < ChunksPerThread; ++i) {
-                load_kv_chunk_reg<type_K>(k_base + int64_t(i * 8) * nb11, lane, k_reg[i]);
-                load_kv_chunk_reg<type_V>(v_base + int64_t(i * 8) * nb21, lane, v_reg[i]);
+            for (int i = 0; i < Cfg::ChunksPerThread; ++i) {
+                load_kv_chunk_reg<type_K>(k_base + int64_t(i * Cfg::RowStep) * nb11, lane_d, k_reg[i]);
+                load_kv_chunk_reg<type_V>(v_base + int64_t(i * Cfg::RowStep) * nb21, lane_d, v_reg[i]);
             }
         } else {
 #pragma unroll
-            for (int i = 0; i < ChunksPerThread; ++i) {
-                const int key = k0 + warp + i * 8;
+            for (int i = 0; i < Cfg::ChunksPerThread; ++i) {
+                const int key = k0 + warp_row + i * Cfg::RowStep;
                 if (key < ne11) {
-                    load_kv_chunk_reg<type_K>(K_head + int64_t(key) * nb11, lane, k_reg[i]);
-                    load_kv_chunk_reg<type_V>(V_head + int64_t(key) * nb21, lane, v_reg[i]);
+                    load_kv_chunk_reg<type_K>(K_head + int64_t(key) * nb11, lane_d, k_reg[i]);
+                    load_kv_chunk_reg<type_V>(V_head + int64_t(key) * nb21, lane_d, v_reg[i]);
                 } else {
                     zero_kv_chunk_reg<type_K>(k_reg[i]);
                     zero_kv_chunk_reg<type_V>(v_reg[i]);
@@ -382,11 +394,11 @@ static __global__ void flash_attn_sm70_small_t_kernel(
 
         // Decode prefetched K/V tile into shared memory.
 #pragma unroll
-        for (int i = 0; i < ChunksPerThread; ++i) {
-            const int key_l = warp + i * 8;
-            const int d     = lane * 8;
-            *reinterpret_cast<int4 *>(&k_s[key_l * Stride + d]) = decode_kv_chunk_reg<type_K>(k_reg[i], lane);
-            *reinterpret_cast<int4 *>(&v_s[key_l * Stride + d]) = decode_kv_chunk_reg<type_V>(v_reg[i], lane);
+        for (int i = 0; i < Cfg::ChunksPerThread; ++i) {
+            const int key_l = warp_row + i * Cfg::RowStep;
+            const int d     = lane_d * 8;
+            *reinterpret_cast<int4 *>(&k_s[key_l * Cfg::Stride + d]) = decode_kv_chunk_reg<type_K>(k_reg[i], lane_d);
+            *reinterpret_cast<int4 *>(&v_s[key_l * Cfg::Stride + d]) = decode_kv_chunk_reg<type_V>(v_reg[i], lane_d);
         }
 
         // Fold next-tile mask probe directly into barrier (1) (zero extra barriers in common case).
@@ -406,11 +418,11 @@ static __global__ void flash_attn_sm70_small_t_kernel(
         const int sub_k0 = k0 + warp * 8;
         float d_score[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-        for (int c = 0; c < DChunks; ++c) {
+        for (int c = 0; c < Cfg::DChunks; ++c) {
             half2 qf[4];
-            volta_load_qp(qf, reinterpret_cast<const half2 *>(&q_s[c * 8]), Stride / 2);
+            volta_load_qp(qf, reinterpret_cast<const half2 *>(&q_s[c * 8]), Cfg::Stride / 2);
             half2 kf[4];
-            volta_load_k(kf, reinterpret_cast<const half2 *>(&k_s[warp * 8 * Stride + c * 8]), Stride / 2);
+            volta_load_k(kf, reinterpret_cast<const half2 *>(&k_s[warp * 8 * Cfg::Stride + c * 8]), Cfg::Stride / 2);
             volta_mma_qk_f32(d_score, qf, kf);
         }
 
@@ -481,9 +493,9 @@ static __global__ void flash_attn_sm70_small_t_kernel(
         }
         __syncthreads(); // (3) full 32x64 P tile visible
 
-        // ---- PV: each warp computes its own D/8 = 32 output columns across all 64 keys ----
+        // ---- PV: each warp computes its own D/8 output columns across all 64 keys ----
 #pragma unroll
-        for (int c = 0; c < DChunksLocal; ++c) {
+        for (int c = 0; c < Cfg::DChunksLocal; ++c) {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 acc_f[c][i] *= ((i & 2) == 0) ? alpha_lo : alpha_hi;
@@ -494,9 +506,9 @@ static __global__ void flash_attn_sm70_small_t_kernel(
             half2 pf[4];
             *reinterpret_cast<int4 *>(pf) = *reinterpret_cast<const int4 *>(&p_s[lane * PStride + g * 8]);
 #pragma unroll
-            for (int c = 0; c < DChunksLocal; ++c) {
+            for (int c = 0; c < Cfg::DChunksLocal; ++c) {
                 half2 vf[4];
-                volta_load_v(vf, reinterpret_cast<const half2 *>(&v_s[g * 8 * Stride + warp * DSlice + c * 8]), Stride / 2);
+                volta_load_v(vf, reinterpret_cast<const half2 *>(&v_s[g * 8 * Cfg::Stride + warp * Cfg::DSlice + c * 8]), Cfg::Stride / 2);
                 volta_mma_pv_f32(acc_f[c], pf, vf);
             }
         }
@@ -528,7 +540,7 @@ static __global__ void flash_attn_sm70_small_t_kernel(
             m_lo   = new_m;
             sum_lo = sum_lo * ms + expf(sink - new_m);
 #pragma unroll
-            for (int c = 0; c < DChunksLocal; ++c) {
+            for (int c = 0; c < Cfg::DChunksLocal; ++c) {
                 acc_f[c][0] *= ms; acc_f[c][1] *= ms;
                 acc_f[c][4] *= ms; acc_f[c][5] *= ms;
             }
@@ -541,7 +553,7 @@ static __global__ void flash_attn_sm70_small_t_kernel(
             m_hi   = new_m;
             sum_hi = sum_hi * ms + expf(sink - new_m);
 #pragma unroll
-            for (int c = 0; c < DChunksLocal; ++c) {
+            for (int c = 0; c < Cfg::DChunksLocal; ++c) {
                 acc_f[c][2] *= ms; acc_f[c][3] *= ms;
                 acc_f[c][6] *= ms; acc_f[c][7] *= ms;
             }
@@ -571,7 +583,7 @@ static __global__ void flash_attn_sm70_small_t_kernel(
     const float inv_l_hi = (split_count == 1 && sum_hi > 0.0f) ? (1.0f / sum_hi) : 1.0f;
 
 #pragma unroll
-    for (int c = 0; c < DChunksLocal; ++c) {
+    for (int c = 0; c < Cfg::DChunksLocal; ++c) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int r = volta_d_get_i(i);
@@ -581,7 +593,7 @@ static __global__ void flash_attn_sm70_small_t_kernel(
             const int gr   = row_base + r;
             const int tok  = ((i & 2) == 0) ? tok_lo : tok_hi;
             const int head = head_base + (gr - tok * gqa_ratio);
-            const int d    = warp * DSlice + c * 8 + volta_d_get_j(i);
+            const int d    = warp * Cfg::DSlice + c * 8 + volta_d_get_j(i);
             const int64_t j_dst = (int64_t(sequence) * ne01 + tok) * ne02 + head;
             float val = acc_f[c][i];
             if (split_count == 1) {
@@ -601,8 +613,9 @@ static __global__ void flash_attn_sm70_small_t_kernel(
 #endif // defined(__CUDA_ARCH__) && __CUDA_ARCH__ == GGML_CUDA_CC_VOLTA
 }
 
-template <ggml_type type_K, ggml_type type_V>
+template <int D, ggml_type type_K, ggml_type type_V>
 static void launch_sm70_small_t_case(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    using Cfg = sm70_tile_cfg<D>;
     const ggml_tensor * Q         = dst->src[0];
     const ggml_tensor * K         = dst->src[1];
     const ggml_tensor * V         = dst->src[2];
@@ -632,20 +645,22 @@ static void launch_sm70_small_t_case(ggml_backend_cuda_context & ctx, ggml_tenso
     const int grid_xz = ntiles_q * ne12 * ne03;
     const int total_kv_tiles = std::max(1, (ne11 + Bc - 1) / Bc);
 
-    // Choose split count to saturate all 80 Volta SMs while avoiding fragmented combine overhead.
+    // Choose split count to saturate all Volta SMs (nsm * MinBlocksPerSM CTAs) while avoiding fragmented combine overhead.
     static const int env_split_keys = []() {
         const char * e = std::getenv("GGML_CUDA_SM70_SMALL_T_SPLIT_KEYS");
         return e ? std::atoi(e) : 0;
     }();
     int splits = 1;
     if (total_kv_tiles > 1 && grid_xz > 0) {
-        const int target_wave_splits = std::max(1, nsm / grid_xz);
+        const int target_wave_splits = std::max(1, (nsm * Cfg::MinBlocksPerSM) / grid_xz);
         if (env_split_keys > 0) {
             const int by_keys = (ne11 + env_split_keys - 1) / env_split_keys;
             splits = std::max(1, std::min({ total_kv_tiles, by_keys, std::max(target_wave_splits, 64) }));
         } else if (ne11 >= 32768) {
-            // Deep context: 1 full wave (80 CTAs) or up to 2 waves when keys/split >= 1920.
-            const int max_two_waves = std::min(64, target_wave_splits * 2);
+            // Deep context: 1 full wave or up to 2 waves when keys/split >= 1920.
+            // Keep D=256 cap at 64; allow D=128 (2 CTAs/SM -> 160 slots on V100) to fill a full wave.
+            const int split_cap     = (D == 128) ? std::max(target_wave_splits, 64) : 64;
+            const int max_two_waves = std::min(split_cap, target_wave_splits * 2);
             const int by_1920       = std::max(target_wave_splits, ne11 / 1920);
             splits = std::max(1, std::min({ total_kv_tiles, by_1920, max_two_waves }));
         } else {
@@ -666,19 +681,21 @@ static void launch_sm70_small_t_case(ggml_backend_cuda_context & ctx, ggml_tenso
     }
 
     auto kernel = use_softcap
-        ? flash_attn_sm70_small_t_kernel<type_K, type_V, true>
-        : flash_attn_sm70_small_t_kernel<type_K, type_V, false>;
+        ? flash_attn_sm70_small_t_kernel<D, type_K, type_V, true>
+        : flash_attn_sm70_small_t_kernel<D, type_K, type_V, false>;
 
-    static std::once_flag smem_once[GGML_CUDA_MAX_DEVICES][2];
+    static std::once_flag smem_once[GGML_CUDA_MAX_DEVICES][2][2];
+    const int d_idx   = (D == 256) ? 1 : 0;
     const int cfg_idx = use_softcap ? 1 : 0;
-    std::call_once(smem_once[device][cfg_idx], [&]() {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmemBytes)));
+    std::call_once(smem_once[device][d_idx][cfg_idx], [&]() {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Cfg::SmemBytes)));
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     });
 
     const dim3 blocks_num(ntiles_q, splits, ne12 * ne03);
     const dim3 block_dim(Threads, 1, 1);
 
-    kernel<<<blocks_num, block_dim, SmemBytes, stream>>>(
+    kernel<<<blocks_num, block_dim, Cfg::SmemBytes, stream>>>(
         (const char *) Q->data,
         (const char *) K->data,
         (const char *) V->data,
@@ -740,12 +757,20 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     if (Q->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256) {
+    const int64_t D = Q->ne[0];
+    if ((D != 128 && D != 256) || K->ne[0] != D || V->ne[0] != D) {
         return false;
     }
-    // Small-T verify & multi-seq decode window (single-token decode stays on flash_attn_ext_vec_gqa).
-    if (Q->ne[1] < 2 || Q->ne[1] > 16) {
-        return false;
+    if (D == 256) {
+        // Small-T verify & multi-seq decode window (single-token decode stays on flash_attn_ext_vec_gqa).
+        if (Q->ne[1] < 2 || Q->ne[1] > 16) {
+            return false;
+        }
+    } else {
+        // D=128 (e.g. Muse Glimmer GQA=16:1): handle both N=1 plain decode and N=2..16 verify.
+        if (Q->ne[1] < 1 || Q->ne[1] > 16) {
+            return false;
+        }
     }
     if (K->ne[1] <= 0 || K->ne[2] <= 0 || Q->ne[2] <= 0 || K->ne[2] != V->ne[2]) {
         return false;
@@ -754,7 +779,7 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
         return false;
     }
     const int64_t gqa_ratio = Q->ne[2] / K->ne[2];
-    if (gqa_ratio < 2) {
+    if (D == 256 ? (gqa_ratio < 2) : (gqa_ratio < 8)) {
         return false;
     }
     if (K->ne[3] != Q->ne[3] || V->ne[3] != Q->ne[3]) {
@@ -785,8 +810,20 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
     // 2048 active keys) nearly every 64-key tile survives and loads full dense K/V (~116 MB/layer).
     // Leaving F16/F16 QSA to fattn.cu routes T=3..16 to Volta sparse MMA_F16 (exact index
     // compaction via flash_attn_mask_to_sparse_indices + 2 CTAs/SM) and T=2 to per-row TILE.
-    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16 &&
-            (ggml_get_op_params_i32(dst, 4) > 0 || Q->ne[1] * gqa_ratio > 32 || K->ne[1] < 40960)) {
+    if (K->type == GGML_TYPE_F16 && V->type == GGML_TYPE_F16) {
+        if (ggml_get_op_params_i32(dst, 4) > 0) {
+            return false;
+        }
+        if (D == 256 && (Q->ne[1] * gqa_ratio > 32 || K->ne[1] < 40960)) {
+            return false;
+        }
+        if (D == 128 && (Q->ne[1] > 2 || K->ne[1] < 16384)) {
+            return false;
+        }
+    }
+    // For D=128 Q8_0/Q8_0 at N=16 deep context, Br=32 scans K/V 8x; fattn.cu MMA beats it by 9-27%.
+    if (D == 128 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0 &&
+            Q->ne[1] >= 16 && K->ne[1] >= 16384) {
         return false;
     }
 
@@ -839,19 +876,31 @@ bool ggml_cuda_flash_attn_ext_sm70_small_t_supported(int device, const ggml_tens
 
 void ggml_cuda_flash_attn_ext_sm70_small_t(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(FLASH_ATTN_AVAILABLE)
+    const int64_t D        = dst->src[0]->ne[0];
     const ggml_type type_K = dst->src[1]->type;
     const ggml_type type_V = dst->src[2]->type;
 
-    if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
-        ggml_sm70_small_t::launch_sm70_small_t_case<GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
-    } else if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
-        ggml_sm70_small_t::launch_sm70_small_t_case<GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
-    } else if (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) {
-        ggml_sm70_small_t::launch_sm70_small_t_case<GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
-    } else if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0) {
-        ggml_sm70_small_t::launch_sm70_small_t_case<GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst);
+    auto dispatch = [&](auto d_tag) {
+        constexpr int DD = decltype(d_tag)::value;
+        if (type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+            ggml_sm70_small_t::launch_sm70_small_t_case<DD, GGML_TYPE_F16, GGML_TYPE_F16>(ctx, dst);
+        } else if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q8_0) {
+            ggml_sm70_small_t::launch_sm70_small_t_case<DD, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0>(ctx, dst);
+        } else if (type_K == GGML_TYPE_Q4_0 && type_V == GGML_TYPE_Q4_0) {
+            ggml_sm70_small_t::launch_sm70_small_t_case<DD, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+        } else if (type_K == GGML_TYPE_Q8_0 && type_V == GGML_TYPE_Q4_0) {
+            ggml_sm70_small_t::launch_sm70_small_t_case<DD, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>(ctx, dst);
+        } else {
+            GGML_ABORT("unsupported K/V type pair in ggml_cuda_flash_attn_ext_sm70_small_t");
+        }
+    };
+
+    if (D == 128) {
+        dispatch(std::integral_constant<int, 128>{});
+    } else if (D == 256) {
+        dispatch(std::integral_constant<int, 256>{});
     } else {
-        GGML_ABORT("unsupported K/V type pair in ggml_cuda_flash_attn_ext_sm70_small_t");
+        GGML_ABORT("unsupported head dim in ggml_cuda_flash_attn_ext_sm70_small_t");
     }
 #else
     GGML_UNUSED_VARS(ctx, dst);

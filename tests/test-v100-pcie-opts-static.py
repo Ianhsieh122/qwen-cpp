@@ -213,6 +213,24 @@ def main() -> None:
     fattn_sm70 = (ROOT / "ggml/src/ggml-cuda/fattn-sm70-small-t.cu").read_text(encoding="utf-8")
     require(fattn_sm70, "tile_mask_hit", "fattn-sm70-small-t.cu missing cooperative tile_mask_hit active guard")
 
+    # Muse Glimmer 1.5 Volta sm_70 D=128 GQA=16:1 FA + boundary/tap/softcap hooks
+    require(fattn_sm70, "sm70_tile_cfg<128>", "fattn-sm70-small-t.cu missing D=128 tile specialization")
+    require(fattn_sm70, "sm70_tile_cfg<128>::SmemBytes == 48 * 1024", "fattn-sm70-small-t.cu missing 48 KB SMEM guard for D=128")
+    require(fattn_sm70, "MinBlocksPerSM  = (D == 128) ? 2 : 1", "fattn-sm70-small-t.cu missing 2 CTAs/SM occupancy for D=128")
+    require(fattn_sm70, "cudaSharedmemCarveoutMaxShared", "fattn-sm70-small-t.cu missing MaxShared carveout attribute")
+    require(fattn_sm70, "launch_sm70_small_t_case<DD, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0>", "fattn-sm70-small-t.cu missing templated Q8_0/Q4_0 dispatch")
+    require(fattn_sm70, "(D == 128) ? std::max(target_wave_splits, 64) : 64", "fattn-sm70-small-t.cu missing full-wave D=128 split cap")
+
+    muse_cpp = (ROOT / "src/models/muse-glimmer.cpp").read_text(encoding="utf-8")
+    for needle in (
+        "maybe_compress_boundary",
+        "dev_output()",
+        "layer_inp_f16",
+        "hparams.f_logit_scale / hparams.f_final_logit_softcapping",
+    ):
+        require(muse_cpp, needle, f"muse-glimmer.cpp missing V100/PCIe hook: {needle}")
+    require(ctx_cpp, "LLM_ARCH_MUSE_GLIMMER", "llama-context.cpp missing LLM_ARCH_MUSE_GLIMMER in set_embeddings_layer_inp_fp16")
+
 
 if __name__ == "__main__":
     main()

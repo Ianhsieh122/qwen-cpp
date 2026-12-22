@@ -74,8 +74,9 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
         }
         auto analysis = p.ref("analysis");
 
-        auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + message + p.content(p.until(eom)));
+        auto recipient     = p.optional(p.literal(" to=user"));
+        auto any_recipient = p.optional(p.literal(" to=") + p.until("<|message|>"));
+        auto final_msg     = p.rule("final", any_recipient + message + p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
@@ -118,7 +119,7 @@ common_chat_params common_chat_params_init_muse_glimmer(const common_chat_templa
 
                 auto open = p.tool_open(start_token + p.literal("assistant to=") + p.tool_name(p.literal(name)) + message);
                 auto body = p.rule("tool-" + std::to_string(tool_index),
-                    p.literal("<atem:function_calls>") + p.space() + p.literal("<atem:invoke name=\"" + name + "\">") + p.space()
+                    p.space() + p.literal("<atem:function_calls>") + p.space() + p.literal("<atem:invoke name=\"" + name + "\">") + p.space()
                     << p.tool_args(args)
                     << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));
 

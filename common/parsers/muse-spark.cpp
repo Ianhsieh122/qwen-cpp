@@ -72,9 +72,10 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
 
         auto aside = p.rule("aside", analysis | preamble);
 
-        auto recipient  = p.optional(p.literal(" to=user"));
-        auto final_msg  = p.rule("final", recipient + p.literal("<|message|>") +
-                                              p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
+        auto recipient     = p.optional(p.literal(" to=user"));
+        auto any_recipient = p.optional(p.literal(" to=") + p.until("<|message|>"));
+        auto final_msg     = p.rule("final", any_recipient + p.literal("<|message|>") +
+                                                 p.content(p.until_one_of({ "<|eot|>", "<|eom|>" })));
 
         if (has_response_format) {
             auto response_json   = p.content(p.schema(p.json(), "response-format-schema", inputs.json_schema));
@@ -117,7 +118,7 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
 
                 auto tool_parser = p.tool(
                     p.tool_open(p.literal(" to=") + p.until("<|message|>") +
-                                p.literal("<|message|><atem:function_calls>") + p.space() +
+                                p.literal("<|message|>") + p.space() + p.literal("<atem:function_calls>") + p.space() +
                                 p.literal("<atem:invoke name=\"") + p.tool_name(p.literal(name)) + p.literal("\">") + p.space())
                     << p.tool_args(args)
                     << p.tool_close(p.literal("</atem:invoke>") + p.space() + p.literal("</atem:function_calls>")));

@@ -93,6 +93,8 @@ ggml_cgraph * mtmd_graph_muse_glimmer::build() {
 
     build_vit_opts opts;
     opts.attn_mask_layers = std::move(attn_mask_layers);
+    // Layer 49 ffn_down exceeds FP16 max (±65,504); prevent Ampere+ cuBLAS F16 temp overflow.
+    opts.ffn_down_f32 = true;
 
     // pre_ln, per-layer transformer, post_ln (all inside build_vit); reference uses exact (erf) GELU
     x = build_vit(x, n_tok, NORM_TYPE_NORMAL, FFN_GELU_ERF, nullptr, add_pos, opts);

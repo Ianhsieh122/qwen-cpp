@@ -290,7 +290,7 @@ ggml_tensor * mtmd_graph::build_vit(
                 layer.ff_up_w, layer.ff_up_b,
                 layer.ff_gate_w, layer.ff_gate_b,
                 layer.ff_down_w, layer.ff_down_b,
-                ffn_t, il);
+                ffn_t, il, opts.ffn_down_f32);
 
         cb(cur, "ffn_out", il);
 
@@ -430,7 +430,8 @@ ggml_tensor * mtmd_graph::build_ffn(
         ggml_tensor * down,
         ggml_tensor * down_b,
         ffn_op_type type_op,
-        int il) const {
+        int il,
+        bool down_f32) const {
 
     ggml_tensor * tmp = up ? build_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);
@@ -498,6 +499,9 @@ ggml_tensor * mtmd_graph::build_ffn(
 
     if (down) {
         cur = build_mm(down, cur);
+        if (down_f32) {
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+        }
     }
 
     if (down_b) {

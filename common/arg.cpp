@@ -441,14 +441,24 @@ static void parse_target_kvarn_swa_cache_type(common_params & params, bool key, 
     }
 
     const int32_t kvarn_bits = kvarn_bits_from_cache_type(cache_type);
-    if (kvarn_bits == 0) {
-        throw std::runtime_error("SWA KVarN cache overrides require a KVarN pseudo type: " + value);
+    if (kvarn_bits != 0) {
+        if (key) {
+            params.cache_kvarn_swa_bits_k = kvarn_bits;
+            params.cache_type_k_swa = GGML_TYPE_COUNT;
+        } else {
+            params.cache_kvarn_swa_bits_v = kvarn_bits;
+            params.cache_type_v_swa = GGML_TYPE_COUNT;
+        }
+        return;
     }
 
+    const ggml_type swa_type = kv_cache_type_from_str(cache_type);
     if (key) {
-        params.cache_kvarn_swa_bits_k = kvarn_bits;
+        params.cache_kvarn_swa_bits_k = 0;
+        params.cache_type_k_swa = swa_type;
     } else {
-        params.cache_kvarn_swa_bits_v = kvarn_bits;
+        params.cache_kvarn_swa_bits_v = 0;
+        params.cache_type_v_swa = swa_type;
     }
 }
 
@@ -2802,18 +2812,24 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_KV_TAIL_TYPE"));
     add_opt(common_arg(
         {"--cache-type-k-swa"}, "TYPE",
-        "SWA-layer KVarN cache type override for K\n"
-        "allowed values: kvarn2, kvarn3, kvarn4, kvarn5, kvarn6, kvarn8\n"
-        "(default: same as --cache-type-k)",
+        string_format(
+            "KV cache data type for K of the SWA layers, ignored by models without a separate SWA cache\n"
+            "allowed values: %s\n"
+            "(default: same as --cache-type-k)",
+            get_all_kv_cache_types(/*include_kvarn_pseudo_types =*/ true).c_str()
+        ),
         [](common_params & params, const std::string & value) {
             parse_target_kvarn_swa_cache_type(params, /*key =*/ true, value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_K_SWA"));
     add_opt(common_arg(
         {"--cache-type-v-swa"}, "TYPE",
-        "SWA-layer KVarN cache type override for V\n"
-        "allowed values: kvarn2, kvarn3, kvarn4, kvarn5, kvarn6, kvarn8\n"
-        "(default: same as --cache-type-v)",
+        string_format(
+            "KV cache data type for V of the SWA layers, ignored by models without a separate SWA cache\n"
+            "allowed values: %s\n"
+            "(default: same as --cache-type-v)",
+            get_all_kv_cache_types(/*include_kvarn_pseudo_types =*/ true).c_str()
+        ),
         [](common_params & params, const std::string & value) {
             parse_target_kvarn_swa_cache_type(params, /*key =*/ false, value);
         }

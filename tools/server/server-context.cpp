@@ -767,10 +767,13 @@ struct server_slot {
     }
 
     bool uses_dflash() const {
-        return task && std::find(
+        return task && std::any_of(
                 task->params.speculative.types.begin(),
                 task->params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != task->params.speculative.types.end();
+                [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                });
     }
 
     bool uses_adaptive_dflash() const {
@@ -2561,14 +2564,20 @@ private:
 
         slot.loop_guard.configure(task.params.reasoning_loop_guard);
 
-        const bool task_uses_dflash = std::find(
+        const bool task_uses_dflash = std::any_of(
                 task.params.speculative.types.begin(),
                 task.params.speculative.types.end(),
-                COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH) != task.params.speculative.types.end();
+                [](common_speculative_type t) {
+                    return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+                           t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2;
+                });
         if (slot.can_speculate() && task_uses_dflash) {
             if (common_speculative_adaptive_dm_supported(slot.spec)) {
-                slot.adaptive_dm.configure(task.params.speculative);
                 const int base_n_max = common_speculative_n_max(&task.params.speculative);
+                slot.adaptive_dm.configure(
+                        task.params.speculative,
+                        common_speculative_adaptive_dm_binary_only(slot.spec),
+                        common_speculative_adaptive_dm_ladder(slot.spec));
                 slot.adaptive_dm.reset_profit_if_config_changed(
                         task.params.speculative, base_n_max, slot.prompt.n_tokens(), &task.params.sampling);
                 slot.adaptive_dm.reset_request_state();
@@ -5705,11 +5714,47 @@ private:
             has_output |= batch.tokens[i].output;
         }
 
+        // Skip target layer-input D2H tap copies and draft process() on paused DFlash2 decode steps.
+        bool pause_spec_taps = false;
+        if (spec && batch.view.size() > 0 && common_speculative_adaptive_dm_pause_taps(spec.get())) {
+            pause_spec_taps = true;
+            for (int32_t i = 0; i < batch.view.size() && pause_spec_taps; ++i) {
+                const auto & tok = batch.view.tokens[i];
+                if (!tok.seq_ids_extra.empty()) {
+                    pause_spec_taps = false;
+                    break;
+                }
+                bool matched_paused = false;
+                for (const auto & s : slots) {
+                    if (s.id == tok.seq_id &&
+                            s.state == SLOT_STATE_GENERATING &&
+                            s.uses_adaptive_dflash() &&
+                            (s.adaptive_dm.dm_binary_only || s.adaptive_dm.ladder_active()) &&
+                            s.adaptive_dm.dm_adaptive &&
+                            s.adaptive_requested_n_max == 0 &&
+                            s.spec_draft.empty() &&
+                            s.spec_i_batch.empty()) {
+                        matched_paused = true;
+                        break;
+                    }
+                }
+                if (!matched_paused) {
+                    pause_spec_taps = false;
+                }
+            }
+        }
+
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
+            if (pause_spec_taps) {
+                llama_set_embeddings_layer_inp_pause(ctx_tgt, true);
+            }
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            if (pause_spec_taps) {
+                llama_set_embeddings_layer_inp_pause(ctx_tgt, false);
+            }
             // State and speculative scheduling inspect memory after prompt-only sub-batches too.
             if (ret == 0) {
                 llama_synchronize(ctx_tgt);
@@ -5798,7 +5843,7 @@ private:
         // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
-        if (spec) {
+        if (spec && !pause_spec_taps) {
             bool ok = true;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
