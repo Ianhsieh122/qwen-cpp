@@ -8,3 +8,12 @@ artifacts/sinq-v050-fixed-vs-auto/run_measured_selection.py -text
 vendor/wuffs/wuffs-v0.4.c linguist-generated=true -diff
 vendor/miniaudio/miniaudio.h linguist-generated=true
 tests/pre-tokenizer/** linguist-generated=true
+
+# Pin source line endings to LF so core.autocrlf=true cannot flip them
+# to CRLF on checkout and produce phantom whole-file diffs.
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.cu text eol=lf
+*.cuh text eol=lf
+*.py text eol=lf

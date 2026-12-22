@@ -179,3 +179,7 @@ tmp_*
 telemetry_*.csv
 proc_*.txt
 bench_*.txt
+
+# Stray tool artifacts (pwsh module cache, python temp dirs)
+/Microsoft/
+/.tmp-python/
